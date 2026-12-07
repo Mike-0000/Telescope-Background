@@ -1,0 +1,74 @@
+# Builds on every push and pull request. A tag v<version> (matching src/version.h) also
+# publishes a GitHub release with the one-click installer:
+#   https://github.com/Mike-0000/Telescope-Background/releases/latest/download/TelescopeBackground-Setup.exe
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: cmd
+        run: build.cmd
+
+      - name: Decoder self-test
+        shell: cmd
+        run: build\decode_test.exe selftest
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item build\TelescopeBackground.exe dist\TelescopeBackground-Setup.exe
+          $h = (Get-FileHash dist\TelescopeBackground-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  TelescopeBackground-Setup.exe" | Out-File -Encoding ascii dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TelescopeBackground-Setup
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: TelescopeBackground-Setup
+          path: dist
+
+      - name: Check that the tag matches src/version.h
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path src/version.h -Pattern 'APP_VERSION_TEXT "(.*)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match version $v in src/version.h" }
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${{ github.ref_name }}" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "${{ github.ref_name }}" dist/TelescopeBackground-Setup.exe dist/SHA256SUMS.txt --clobber
+          } else {
+            gh release create "${{ github.ref_name }}" dist/TelescopeBackground-Setup.exe dist/SHA256SUMS.txt --title "Telescope Background ${{ github.ref_name }}" --notes-file .github/release-notes.md
+          }

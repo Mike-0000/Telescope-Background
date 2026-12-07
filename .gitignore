@@ -1,0 +1,7 @@
+build/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.res
+tests/synth/
