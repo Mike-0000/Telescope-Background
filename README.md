@@ -63,7 +63,7 @@ GitHub Actions (`.github/workflows/build.yml`) builds every push and runs the de
 publish a release, bump `src/version.h` and push a matching tag:
 
 ```powershell
-git tag v1.1.0; git push origin v1.1.0
+git tag v1.2.0; git push origin v1.2.0
 ```
 
 The workflow attaches `TelescopeBackground-Setup.exe` and its SHA-256 to the release, and the

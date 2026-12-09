@@ -7,3 +7,11 @@
   click **More info**, then **Run anyway**.
 - Running a newer Setup over an existing install updates it and keeps your images, progress
   and settings. Uninstall in **Settings > Apps > Installed apps > Telescope Background**.
+
+**New in 1.2.0**
+
+- **Overviews:** every 4 passes the pan eases to a stop, zooms out to show the passes it has
+  just toured together, holds, then zooms back in to the very same pixel and carries on. The
+  pan itself stays exact 1:1, and no view ever shows the black margin. Change or turn it off
+  on the new **Overview** page in Settings.
+- Rows now end where the move to the next row can go straight down, instead of sliding sideways.

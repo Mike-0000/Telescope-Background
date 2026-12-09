@@ -27,6 +27,10 @@ jobs:
         shell: cmd
         run: build\decode_test.exe selftest
 
+      - name: Overview tests
+        shell: cmd
+        run: build\overview_test.exe
+
       - name: Package
         shell: pwsh
         run: |
