@@ -8,6 +8,7 @@
 #include <dxgi1_2.h>
 
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +44,19 @@ public:
     // DXGI statistics of the frames actually shown (false when unavailable).
     bool FrameStats(DXGI_FRAME_STATISTICS* fs) const { return swap_ && SUCCEEDED(swap_->GetFrameStatistics(fs)); }
 
+    // Overview support (overview_render.h). The device and immediate context, for the
+    // overview's own GPU objects; null before Init and after Shutdown.
+    ID3D11Device* Device() const { return dev_; }
+    ID3D11DeviceContext* Context() const { return ctx_; }
+    // Draws a frame the caller fills itself, then presents it exactly as Draw does. fill gets
+    // the immediate context and the current back buffer (Width() x Height(),
+    // B8G8R8A8_UNORM); it must write every pixel and must not keep the back buffer. If fill
+    // fails nothing is presented and its HRESULT is returned (DXGI_ERROR_DEVICE_REMOVED if
+    // the device was lost), so the caller can draw the normal way instead. Otherwise returns
+    // what Draw would: S_OK, DXGI_STATUS_OCCLUDED or an error. Draw needs no invalidation
+    // afterwards: Compose rewrites every pixel of every frame.
+    HRESULT DrawExternal(const std::function<HRESULT(ID3D11DeviceContext* ctx, ID3D11Texture2D* back)>& fill);
+
 private:
     struct Tile {
         ID3D11Texture2D* tex = nullptr;
@@ -56,6 +70,7 @@ private:
     bool EnsureFadeResources();
     void ReleaseFadeResources();
     void EvictIfNeeded();
+    HRESULT PresentBack();  // DrawExternal's present: a copy of Draw's
 
     HWND hwnd_ = nullptr;
     int width_ = 0, height_ = 0;

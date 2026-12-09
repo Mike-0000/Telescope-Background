@@ -86,6 +86,10 @@ int RunVerifyScreen(int, wchar_t**) {
     int w = _wtoi(ReadIni(statusPath, L"view_w").c_str());
     int h = _wtoi(ReadIni(statusPath, L"view_h").c_str());
     bool fading = ReadIni(statusPath, L"fading") == L"1";
+    // An overview playing ("brake" .. "launch") is not the plain 1:1 pan. "off", "idle" and no
+    // key at all (an older wallpaper) are.
+    const std::wstring overview = ReadIni(statusPath, L"overview");
+    const bool overviewPlaying = !overview.empty() && overview != L"off" && overview != L"idle";
     if (cachePath.empty() || w <= 0 || h <= 0) {
         printf("The wallpaper is not showing an image yet.\n");
         if (!wasPaused) SendCmd(ctl, CMD_RESUME);
@@ -93,6 +97,12 @@ int RunVerifyScreen(int, wchar_t**) {
     }
     if (fading) {
         printf("A crossfade is in progress; try again in a few seconds.\n");
+        if (!wasPaused) SendCmd(ctl, CMD_RESUME);
+        return 2;
+    }
+    if (overviewPlaying) {
+        printf("An overview (zoom out and back) is in progress (%s); try again in half a minute.\n",
+               WideToUtf8(overview).c_str());
         if (!wasPaused) SendCmd(ctl, CMD_RESUME);
         return 2;
     }

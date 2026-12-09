@@ -396,3 +396,31 @@ void Renderer::Prefetch(const DrawView& v, int maxTiles) {
                 loaded++;
             }
 }
+
+HRESULT Renderer::DrawExternal(const std::function<HRESULT(ID3D11DeviceContext*, ID3D11Texture2D*)>& fill) {
+    if (lost_ || !swap_) return DXGI_ERROR_DEVICE_REMOVED;
+    if (!back_ || !fill) return E_FAIL;
+    frame_++;
+    HRESULT hr = fill(ctx_, back_);
+    if (FAILED(hr)) {
+        // Nothing is presented: the back buffer may hold a partial frame.
+        if (IsDeviceLoss(hr) || IsDeviceLoss(dev_->GetDeviceRemovedReason())) {
+            Log(L"GPU device lost (%08lx, reason %08lx)", hr, dev_->GetDeviceRemovedReason());
+            lost_ = true;
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+        return hr;
+    }
+    return PresentBack();
+}
+
+HRESULT Renderer::PresentBack() {
+    // Same as the end of Draw.
+    HRESULT hr = swap_->Present(1, 0);
+    if (IsDeviceLoss(hr)) {
+        Log(L"GPU device lost (%08lx, reason %08lx)", hr, dev_->GetDeviceRemovedReason());
+        lost_ = true;
+    }
+    if (lost_) return DXGI_ERROR_DEVICE_REMOVED;
+    return hr;
+}

@@ -1,14 +1,17 @@
 # Telescope Background
 
 A live Windows wallpaper for gigapixel telescope images, made for the NASA Nancy Grace Roman
-Space Telescope first images (released 2026-12-07). The wallpaper is never scaled: one image
-pixel is one screen pixel. It pans very slowly across each image until every part with content
-has been on screen, crossfades to the next image, and loops.
+Space Telescope first images (released 2026-12-07). The pan is never scaled: one image pixel is
+one screen pixel. It pans very slowly across each image until every part with content has been
+on screen, crossfades to the next image, and loops.
 
-- **Lossless.** Pixels go from the source file to the screen unchanged. The custom decoder is
-  bit-exact, the cache stores raw RGB, and the GPU copies tiles with `CopySubresourceRegion`
-  (no filtering, no resampling, no color conversion). The pan moves in whole pixels.
-  `--verify-screen` checks this on the real desktop.
+- **Lossless.** While panning, pixels go from the source file to the screen unchanged. The
+  custom decoder is bit-exact, the cache stores raw RGB, and the GPU copies tiles with
+  `CopySubresourceRegion` (no filtering, no resampling, no color conversion). The pan moves in
+  whole pixels. `--verify-screen` checks this on the real desktop.
+- **Overviews.** Every 4 passes the pan eases to a stop, zooms out (4x by default) to show the
+  passes just toured, holds, zooms back in to the very same pixel and eases back to speed, in
+  about 24 s. This is the only time a downscaled view is shown; `overview=0` turns it off.
 - **Behind the desktop icons**, like a normal wallpaper, on both Explorer layouts (Windows 11
   24H2+ and older Windows 10/11).
 - **No third-party libraries.** C++17 and Windows APIs only (Win32, Direct3D 11, DXGI). The
@@ -81,6 +84,7 @@ Command line, run against the running instance:
 | `--settings` | open the settings window |
 | `--verify-screen` | pause, capture the desktop, compare with the image pixels, resume |
 | `--check-paths [W H]` | plan every prepared image and check that no position shows margin or solid black |
+| `--check-overviews [W H]` | plan every prepared image's overviews and check each wide view against the margin |
 | `--prepare` | build missing caches now |
 | `--download-images [DIR]` | download the missing NASA images now (resumable) |
 | `--uninstall [--delete-data]` | remove; `--delete-data` also deletes the NASA images, prepared copies and settings |
@@ -91,12 +95,14 @@ From PowerShell, pipe the output (`... --status | Out-String`) so the shell wait
 ## Settings
 
 Tray > **Settings...** opens the settings window (`--settings` from the command line). It has
-three pages:
+four pages:
 
 - **Motion**: the pan speed (slider, number or presets from 10 to 1000 px/s, with the exact
   cadence it gives on your display) and how much of each image to tour: every part, a fixed
   number of passes, or a time limit per image, met with fewer passes, by panning faster, or by
   moving on when the time is up. A panel shows how long one loop of all images takes.
+- **Overview**: whether to zoom out every few passes, how often, how far (2x, 4x or 8x), how
+  long each zoom and the hold take, and how long one overview lasts.
 - **Images**: every image with its size, passes, share shown, speed and tour time for your
   screen, recalculated as you change settings. Untick images to leave them out. Order (by name or
   shuffle), random start point, crossfade length, minimum time per image, black margins.
@@ -125,6 +131,11 @@ applies when the wallpaper restarts.
 | `min_seconds_per_image` | 120 | images with a shorter tour stay on screen this long |
 | `disabled_images` | | file names left out of the rotation, separated by `\|` |
 | `fade_seconds` | 3 | crossfade between images |
+| `overview` | 1 | every few passes, ease to a stop, zoom out to show the passes just toured, hold, then zoom back in to the same pixel and carry on (`0`: always pan at 1:1, exactly as before) |
+| `overview_every_passes` | 4 | passes between overviews (1-64) |
+| `overview_zoom` | 4 | how far to zoom out: 2, 4 or 8 times (less where the image has no room) |
+| `overview_zoom_seconds` | 6 | seconds each zoom, out and back in, takes (1-60) |
+| `overview_hold_seconds` | 8 | seconds the zoomed-out view is held (0-600) |
 | `pause_when_locked` | 1 | hold the pan while locked or the display is off |
 | `pause_when_fullscreen` | 1 | stop drawing while a fullscreen game or presentation runs |
 | `pause_on_battery` | 0 | hold the pan while running on battery |
@@ -134,12 +145,15 @@ applies when the wallpaper restarts.
 
 Showing every part of an image takes a long time at 1:1. At 33 px/s (165 Hz) on a 2560x1440
 screen: Fornax A 3 h, Abell 3128 3 h 15 min, Carina 7 h 20 min, LMC 8 h 15 min, Galactic Center
-15 h, Orion 17 h 30 min; about 54 hours for the whole loop. For shorter tours raise the speed
+15 h, Orion 17 h 30 min; about 54 hours for the whole loop. With the default settings, overviews
+add about 24 s per 4 passes, roughly 1-2% of these times. For shorter tours raise the speed
 or pick a time limit per image: at 165 px/s with `tour=time` and 60 minutes, the loop takes about
 5 hours. Progress is saved, so the pan continues where it left off after a restart.
 
-The pan never resamples or blurs: every frame is an exact copy of image pixels shifted by one
-whole pixel. Windows HDR, Night light or Auto Color Management change what the display shows
+The pan never resamples or blurs: every frame of it is an exact copy of image pixels shifted by
+one whole pixel. Only an overview shows a smaller view, built on demand on a background thread
+from the 1:1 tiles (2x2 box averages in linear light; nothing extra is cached). It never shows
+margin, and images under two screens wide or tall get none. Windows HDR, Night light or Auto Color Management change what the display shows
 after composition, so turn those off if you compare screenshots with the source.
 
 ### Black margins
@@ -154,7 +168,7 @@ screen on usable blocks at every position. Where a pass cannot continue through 
 crossfades to the next usable stretch instead of panning over black. Real dark sky is not
 affected: it has scattered stars and only a few percent of exactly black pixels.
 `TelescopeBackground.exe --check-paths` plans every image and checks each position
-independently.
+independently; `--check-overviews` does the same for every overview's wide view.
 
 ## How it works
 
@@ -163,6 +177,7 @@ independently.
 | `src/desktop.cpp` | finds the wallpaper layer. On 24H2+, `Progman` owns `SHELLDLL_DefView` (icons) and a `WorkerW` (static wallpaper); our window becomes a child of `Progman` directly below the icons. On older builds, message `0x052C` splits the desktop and our window goes into the `WorkerW` behind the icons. Re-attaches after Explorer restarts. |
 | `src/renderer.cpp` | D3D11 flip-model swap chain on that window, a GPU tile cache (512x512 tiles), exact tile copies. A pixel shader is used only during crossfades. |
 | `src/planner.cpp` | serpentine path of horizontal passes inside the usable blocks, integer pixel positions, crossfade jumps between separate usable stretches. |
+| `src/overview*.cpp` | overviews: where each stops and how far it can zoom out, the background thread that builds the wide view from the 1:1 tiles, the zoom shader, `--check-overviews`. |
 | `src/cache.cpp` | `.tbc` tile cache: raw RGB tiles, the usable-area map (margin detection above), and the source file's size and timestamp (a changed source is decoded again). |
 | `src/decode_tiff.cpp`, `inflate.cpp`, `lzw.cpp` | TIFF and BigTIFF; strips or tiles; uncompressed, LZW, Deflate or PackBits; horizontal predictor; 8/16-bit; decoded in parallel. |
 | `src/decode_wic.cpp` | Windows Imaging Component fallback for other formats. |
@@ -171,6 +186,7 @@ independently.
 | `src/download.cpp` | resumable WinHTTP downloads of the NASA images. |
 | `src/verify.cpp` | `--verify-screen`. |
 | `tests/decode_test.cpp` | decoder tests (`build.cmd decode_test`). |
+| `tests/overview_test.cpp` | overview planning tests (`build.cmd overview_test`). |
 
 ## Credits
 

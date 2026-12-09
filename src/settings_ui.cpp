@@ -1,5 +1,5 @@
-// Settings window: a sidebar with three pages (Motion, Images, System), live estimates of how
-// long each image's tour takes with the settings being edited, and OK / Cancel / Apply.
+// Settings window: a sidebar with four pages (Motion, Overview, Images, System), live estimates
+// of how long each image's tour takes with the settings being edited, and OK / Cancel / Apply.
 // Plain Win32 and common controls, laid out in device-independent pixels and re-laid out
 // when the window moves to a monitor with another DPI.
 #include "settings_ui.h"
@@ -90,6 +90,16 @@ enum Id : int {
     ID_LINKS,
     ID_STATUS = 1080,
     ID_APPLY,
+    ID_OV_ENABLE = 1100,
+    ID_OV_EVERY_ED,
+    ID_OV_EVERY_UD,
+    ID_OV_ZOOM_CB,
+    ID_OV_ZOOM_NOTE,
+    ID_OV_ZOOMSEC_ED,
+    ID_OV_ZOOMSEC_UD,
+    ID_OV_HOLD_ED,
+    ID_OV_HOLD_UD,
+    ID_OV_SUMMARY,
 };
 
 struct Preset {
@@ -98,9 +108,15 @@ struct Preset {
 };
 const Preset kPresets[] = {{L"Drift", 10}, {L"Calm", 30}, {L"Steady", 60}, {L"Brisk", 150}, {L"Fast", 400}, {L"Rush", 1000}};
 
-const wchar_t* kPages[] = {L"Motion", L"Images", L"System"};
-// Segoe Fluent Icons / MDL2 Assets glyphs: stopwatch, photo, settings.
-const wchar_t* kPageIcons[] = {L"", L"", L""};
+// Pages, in sidebar order. Each control is built with the page it belongs to.
+enum Page : int { kPageMotion, kPageOverview, kPageImages, kPageSystem, kPageCount };
+const wchar_t* kPages[kPageCount] = {L"Motion", L"Overview", L"Images", L"System"};
+// Segoe Fluent Icons / MDL2 Assets glyphs: stopwatch, zoom out, photo, settings.
+const wchar_t* kPageIcons[kPageCount] = {L"", L"", L"", L""};
+
+// Time an overview spends braking, settling, landing and launching around its two zooms and
+// its hold, in seconds (the phase lengths in overview.h: 1.5 + 0.8 + 0.6 + 1.5).
+constexpr double kOverviewRampSeconds = 4.4;
 
 enum class Font { Body, Semibold, Caption, Section, Title, Icon, SideTitle };
 
@@ -119,6 +135,12 @@ std::wstring Duration(double s) {
     if (m < 60) return Fmt(L"%lld min", m);
     if (m < 48 * 60) return Fmt(L"%lld h %02lld min", m / 60, m % 60);
     return Fmt(L"%lld d %lld h", m / 1440, (m % 1440 + 30) / 60);
+}
+
+// Like Duration, but in seconds below a minute and a half ("24 seconds").
+std::wstring ShortDuration(double s) {
+    if (s < 90) return Fmt(L"%lld seconds", (long long)std::llround(s));
+    return Duration(s);
 }
 
 std::wstring Ordinal(int n) {
@@ -276,6 +298,7 @@ struct RowResult {
     bool ok = false;
     int w = 0, h = 0, passes = 0;
     double coverage = 0, speed = 0, seconds = 0, shown = 0;  // shown: share of the path travelled
+    double passSeconds = 0;  // time one pass takes, on average (0 = the image has no passes)
 };
 
 struct Control {
@@ -315,6 +338,7 @@ private:
     void RequestEstimates();
     void OnEstimates(unsigned gen, std::vector<RowResult>* r);
     void UpdateSummaries();
+    void UpdateOverviewSummary(const Config& c);
     void SetStatus(const std::wstring& s, bool error = false);
     bool Apply();
     void Worker();
@@ -329,6 +353,7 @@ private:
     std::vector<Control> ctls_;
     std::vector<std::pair<int, int>> spins_;  // (up-down id, edit id)
     std::vector<HWND> captions_, panelCtls_;
+    std::vector<std::pair<int, HWND>> panels_;  // (page, heading control) of each painted panel
     HFONT fonts_[7] = {};
     std::wstring bodyFace_ = L"Segoe UI", iconFace_ = L"Segoe MDL2 Assets";
     HBRUSH bgBrush_ = nullptr, panelBrush_ = nullptr;
@@ -393,140 +418,187 @@ void SettingsWindow::Build() {
 
     // ---- Motion -------------------------------------------------------------------
     int y = 24;
-    AddLabel(0, L"Motion", X, y, W, 36, Font::Title);
+    AddLabel(kPageMotion, L"Motion", X, y, W, 36, Font::Title);
     y += 48;
-    AddLabel(0, L"Speed", X, y, W, 22, Font::Section);
+    AddLabel(kPageMotion, L"Speed", X, y, W, 22, Font::Section);
     y += 26;
-    AddCaption(0,
+    AddCaption(kPageMotion,
                L"How fast the view glides across the image. It always moves in whole pixels, so the picture "
                L"stays perfectly sharp at every speed.",
-               X, y, W, 34);
+               X, y, W, 38);
     y += 42;
-    HWND tb = Add(0, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND, X - 6, y,
-                  W - 150, 32, ID_SPEED_TB);
+    HWND tb = Add(kPageMotion, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND, X - 6,
+                  y, W - 150, 32, ID_SPEED_TB);
     SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(0, 1000));
     SendMessageW(tb, TBM_SETPAGESIZE, 0, 50);
-    Add(0, WC_EDITW, L"", WS_TABSTOP | ES_RIGHT | ES_AUTOHSCROLL, X + W - 132, y + 1, 72, 30, ID_SPEED_ED,
+    Add(kPageMotion, WC_EDITW, L"", WS_TABSTOP | ES_RIGHT | ES_AUTOHSCROLL, X + W - 132, y + 1, 72, 30, ID_SPEED_ED,
         Font::Semibold, WS_EX_CLIENTEDGE);
-    AddLabel(0, L"px/s", X + W - 52, y + 6, 52, 22);
+    AddLabel(kPageMotion, L"px/s", X + W - 52, y + 6, 52, 22);
     y += 36;
-    AddCaption(0, L"", X, y, W, 20, ID_CADENCE);
+    AddCaption(kPageMotion, L"", X, y, W, 20, ID_CADENCE);
     y += 28;
     for (int i = 0; i < 6; i++) {
         std::wstring t = Fmt(L"%s  %s", kPresets[i].name, Num(kPresets[i].speed).c_str());
-        Add(0, WC_BUTTONW, t.c_str(), WS_TABSTOP | BS_PUSHBUTTON, X + i * (W + 8) / 6, y, (W + 8) / 6 - 8, 30,
+        Add(kPageMotion, WC_BUTTONW, t.c_str(), WS_TABSTOP | BS_PUSHBUTTON, X + i * (W + 8) / 6, y, (W + 8) / 6 - 8, 30,
             ID_PRESET0 + i);
     }
     y += 48;
-    AddLabel(0, L"Tour of each image", X, y, W, 22, Font::Section);
+    AddLabel(kPageMotion, L"Tour of each image", X, y, W, 22, Font::Section);
     y += 26;
-    AddCaption(0,
+    AddCaption(kPageMotion,
                L"Showing every part of a gigapixel mosaic at full resolution can take most of a day. Choose how "
                L"much of each image to show before moving on to the next.",
-               X, y, W, 34);
+               X, y, W, 38);
     y += 42;
-    Add(0, WC_BUTTONW, L"Show every part of the image", WS_GROUP | radio, X, y, W, 26, ID_TOUR_FULL);
+    Add(kPageMotion, WC_BUTTONW, L"Show every part of the image", WS_GROUP | radio, X, y, W, 26, ID_TOUR_FULL);
     y += 30;
-    Add(0, WC_BUTTONW, L"A fixed number of passes:", radio, X, y, 200, 26, ID_TOUR_PASSES);
-    AddNumber(0, X + 206, y - 1, 76, ID_ROWS_ED, ID_ROWS_UD, 1, 10000);
-    AddCaption(0, L"evenly spread over the image", X + 294, y + 4, W - 294, 22);
+    Add(kPageMotion, WC_BUTTONW, L"A fixed number of passes:", radio, X, y, 200, 26, ID_TOUR_PASSES);
+    AddNumber(kPageMotion, X + 206, y - 1, 76, ID_ROWS_ED, ID_ROWS_UD, 1, 10000);
+    AddCaption(kPageMotion, L"evenly spread over the image", X + 294, y + 4, W - 294, 22);
     y += 32;
-    Add(0, WC_BUTTONW, L"Fit each image into", radio, X, y, 200, 26, ID_TOUR_TIME);
-    AddNumber(0, X + 206, y - 1, 76, ID_MIN_ED, ID_MIN_UD, 1, 10080);
-    AddLabel(0, L"minutes", X + 290, y + 4, 62, 22);
-    HWND cb = Add(0, WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, X + 356, y - 1, W - 356, 200,
-                  ID_FIT_CB);
+    Add(kPageMotion, WC_BUTTONW, L"Fit each image into", radio, X, y, 200, 26, ID_TOUR_TIME);
+    AddNumber(kPageMotion, X + 206, y - 1, 76, ID_MIN_ED, ID_MIN_UD, 1, 10080);
+    AddLabel(kPageMotion, L"minutes", X + 290, y + 4, 62, 22);
+    HWND cb = Add(kPageMotion, WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, X + 356, y - 1, W - 356,
+                  200, ID_FIT_CB);
     SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"with fewer passes, further apart");
     SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"by panning faster");
     SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"then move on to the next image");
     y += 40;
-    AddLabel(0, L"Pass overlap", X, y + 5, 120, 22);
-    HWND ov = Add(0, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND, X + 120, y,
-                  W - 200, 32, ID_OVERLAP_TB);
+    AddLabel(kPageMotion, L"Pass overlap", X, y + 5, 120, 22);
+    HWND ov = Add(kPageMotion, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND,
+                  X + 120, y, W - 200, 32, ID_OVERLAP_TB);
     SendMessageW(ov, TBM_SETRANGE, TRUE, MAKELPARAM(0, 90));
     SendMessageW(ov, TBM_SETPAGESIZE, 0, 5);
-    AddLabel(0, L"", X + W - 70, y + 5, 70, 22, Font::Semibold, ID_OVERLAP_VAL);
+    AddLabel(kPageMotion, L"", X + W - 70, y + 5, 70, 22, Font::Semibold, ID_OVERLAP_VAL);
     y += 34;
-    AddCaption(0, L"How much of the screen height neighbouring passes share.", X + 120, y, W - 120, 20);
+    AddCaption(kPageMotion, L"How much of the screen height neighbouring passes share.", X + 120, y, W - 120, 20);
     y += 30;
     // Estimate panel (its background is painted in Paint()).
-    HWND s1 = AddLabel(0, L"Estimated tour", X + 20, y + 12, W - 40, 22, Font::Semibold);
-    HWND s2 = AddLabel(0, L"Calculating...", X + 20, y + 36, W - 40, 40, Font::Body, ID_SUMMARY);
+    HWND s1 = AddLabel(kPageMotion, L"Estimated tour", X + 20, y + 12, W - 40, 22, Font::Semibold);
+    HWND s2 = AddLabel(kPageMotion, L"Calculating...", X + 20, y + 36, W - 40, 40, Font::Body, ID_SUMMARY);
     panelCtls_.push_back(s1);
     panelCtls_.push_back(s2);
+    panels_.push_back({kPageMotion, s1});
+
+    // ---- Overview -----------------------------------------------------------------
+    // One column of fields on the grid of the Images page: label, 76 px field, unit.
+    const int F = X + 256, U = X + 342;
+    y = 24;
+    AddLabel(kPageOverview, L"Overview", X, y, W, 36, Font::Title);
+    y += 48;
+    AddCaption(kPageOverview,
+               L"Every few passes the view can ease to a stop, pull back to show the passes it has just toured "
+               L"together, then return to the very same pixel and carry on.",
+               X, y, W, 38);  // two lines, with room for their descenders at 150% and above
+    y += 42;
+    Add(kPageOverview, WC_BUTTONW, L"Zoom out for an overview every", WS_GROUP | check, X, y + 1, 250, 26,
+        ID_OV_ENABLE);
+    AddNumber(kPageOverview, F, y, 76, ID_OV_EVERY_ED, ID_OV_EVERY_UD, 1, 64);
+    AddLabel(kPageOverview, L"passes", U, y + 4, 100, 22);
+    y += 48;
+    AddLabel(kPageOverview, L"The wide view", X, y, W, 22, Font::Section);
+    y += 26;
+    AddCaption(kPageOverview, L"Where an image has no room for the full zoom, the view pulls back less.", X, y, W, 20);
+    y += 32;
+    AddLabel(kPageOverview, L"Zoom out to", X, y + 4, 250, 22);
+    HWND zc = Add(kPageOverview, WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, F, y, 76, 200,
+                  ID_OV_ZOOM_CB);
+    SendMessageW(zc, CB_ADDSTRING, 0, (LPARAM)L"2×");
+    SendMessageW(zc, CB_ADDSTRING, 0, (LPARAM)L"4×");
+    SendMessageW(zc, CB_ADDSTRING, 0, (LPARAM)L"8×");
+    AddCaption(kPageOverview, L"", U, y + 5, W - 342, 22, ID_OV_ZOOM_NOTE);
+    y += 36;
+    AddLabel(kPageOverview, L"Each zoom, out and back, takes", X, y + 4, 250, 22);
+    AddNumber(kPageOverview, F, y, 76, ID_OV_ZOOMSEC_ED, ID_OV_ZOOMSEC_UD, 1, 60);
+    AddLabel(kPageOverview, L"seconds", U, y + 4, 100, 22);
+    y += 36;
+    AddLabel(kPageOverview, L"Hold the wide view for", X, y + 4, 250, 22);
+    AddNumber(kPageOverview, F, y, 76, ID_OV_HOLD_ED, ID_OV_HOLD_UD, 0, 600);
+    AddLabel(kPageOverview, L"seconds", U, y + 4, 100, 22);
+    y += 56;
+    // Timing panel (painted in Paint(), like the estimate panel on the Motion page).
+    HWND o1 = AddLabel(kPageOverview, L"Estimated timing", X + 20, y + 12, W - 40, 22, Font::Semibold);
+    HWND o2 = AddLabel(kPageOverview, L"Calculating...", X + 20, y + 36, W - 40, 40, Font::Body, ID_OV_SUMMARY);
+    panelCtls_.push_back(o1);
+    panelCtls_.push_back(o2);
+    panels_.push_back({kPageOverview, o1});
 
     // ---- Images -------------------------------------------------------------------
     y = 24;
-    AddLabel(1, L"Images", X, y, W, 36, Font::Title);
+    AddLabel(kPageImages, L"Images", X, y, W, 36, Font::Title);
     y += 48;
-    AddCaption(1, L"", X, y, W, 34, ID_LIST_SUMMARY + 100);
+    AddCaption(kPageImages, L"", X, y, W, 38, ID_LIST_SUMMARY + 100);
     y += 40;
-    HWND lv = Add(1, WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
-                                            LVS_NOSORTHEADER,
-                  X, y, W, 236, ID_LIST);
+    HWND lv = Add(kPageImages, WC_LISTVIEWW, L"",
+                  WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, y, W,
+                  236, ID_LIST);
     ListView_SetExtendedListViewStyle(lv, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     SetWindowTheme(lv, L"Explorer", nullptr);
     y += 246;
-    AddLabel(1, L"", X, y, W, 22, Font::Semibold, ID_LIST_SUMMARY);
+    AddLabel(kPageImages, L"", X, y, W, 22, Font::Semibold, ID_LIST_SUMMARY);
     y += 40;
-    AddLabel(1, L"Order", X, y, W, 22, Font::Section);
+    AddLabel(kPageImages, L"Order", X, y, W, 22, Font::Section);
     y += 30;
-    Add(1, WC_BUTTONW, L"By name", WS_GROUP | radio, X, y, 140, 26, ID_ORDER_NAME);
-    Add(1, WC_BUTTONW, L"Shuffle", radio, X + 150, y, 140, 26, ID_ORDER_SHUFFLE);
+    Add(kPageImages, WC_BUTTONW, L"By name", WS_GROUP | radio, X, y, 140, 26, ID_ORDER_NAME);
+    Add(kPageImages, WC_BUTTONW, L"Shuffle", radio, X + 150, y, 140, 26, ID_ORDER_SHUFFLE);
     y += 32;
-    Add(1, WC_BUTTONW, L"Start each image at a random point (the tour wraps round to show the rest)",
+    Add(kPageImages, WC_BUTTONW, L"Start each image at a random point (the tour wraps round to show the rest)",
         WS_GROUP | check, X, y, W, 26, ID_RANDOM_START);
     y += 40;
-    AddLabel(1, L"Crossfade between images", X, y + 4, 250, 22);
-    AddNumber(1, X + 256, y, 76, ID_FADE_ED, ID_FADE_UD, 0, 30);
-    AddLabel(1, L"seconds", X + 342, y + 4, 100, 22);
+    AddLabel(kPageImages, L"Crossfade between images", X, y + 4, 250, 22);
+    AddNumber(kPageImages, X + 256, y, 76, ID_FADE_ED, ID_FADE_UD, 0, 30);
+    AddLabel(kPageImages, L"seconds", X + 342, y + 4, 100, 22);
     y += 36;
-    AddLabel(1, L"Short tours stay on screen at least", X, y + 4, 250, 22);
-    AddNumber(1, X + 256, y, 76, ID_HOLD_ED, ID_HOLD_UD, 0, 86400);
-    AddLabel(1, L"seconds", X + 342, y + 4, 100, 22);
+    AddLabel(kPageImages, L"Short tours stay on screen at least", X, y + 4, 250, 22);
+    AddNumber(kPageImages, X + 256, y, 76, ID_HOLD_ED, ID_HOLD_UD, 0, 86400);
+    AddLabel(kPageImages, L"seconds", X + 342, y + 4, 100, 22);
     y += 40;
-    Add(1, WC_BUTTONW, L"Never show the black margins around mosaics", check, X, y, W, 26, ID_SKIP_EMPTY);
+    Add(kPageImages, WC_BUTTONW, L"Never show the black margins around mosaics", check, X, y, W, 26, ID_SKIP_EMPTY);
 
     // ---- System -------------------------------------------------------------------
     y = 24;
-    AddLabel(2, L"System", X, y, W, 36, Font::Title);
+    AddLabel(kPageSystem, L"System", X, y, W, 36, Font::Title);
     y += 48;
-    AddLabel(2, L"When to pause", X, y, W, 22, Font::Section);
+    AddLabel(kPageSystem, L"When to pause", X, y, W, 22, Font::Section);
     y += 32;
-    Add(2, WC_BUTTONW, L"Pause while the PC is locked or the display is off", check, X, y, W, 26, ID_P_LOCK);
+    Add(kPageSystem, WC_BUTTONW, L"Pause while the PC is locked or the display is off", check, X, y, W, 26, ID_P_LOCK);
     y += 30;
-    Add(2, WC_BUTTONW, L"Stop drawing while a fullscreen game or presentation runs", check, X, y, W, 26, ID_P_FS);
+    Add(kPageSystem, WC_BUTTONW, L"Stop drawing while a fullscreen game or presentation runs", check, X, y, W, 26,
+        ID_P_FS);
     y += 30;
-    Add(2, WC_BUTTONW, L"Pause while running on battery power", check, X, y, W, 26, ID_P_BATT);
+    Add(kPageSystem, WC_BUTTONW, L"Pause while running on battery power", check, X, y, W, 26, ID_P_BATT);
     y += 48;
-    AddLabel(2, L"Images and storage", X, y, W, 22, Font::Section);
+    AddLabel(kPageSystem, L"Images and storage", X, y, W, 22, Font::Section);
     y += 26;
-    AddCaption(2, L"Changing these restarts the wallpaper. Your place in each image is kept.", X, y, W, 20);
+    AddCaption(kPageSystem, L"Changing these restarts the wallpaper. Your place in each image is kept.", X, y, W, 20);
     y += 32;
-    AddLabel(2, L"Images folder", X, y, W, 20);
+    AddLabel(kPageSystem, L"Images folder", X, y, W, 20);
     y += 22;
-    Add(2, WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, X, y, W - 110, 28, ID_IMG_ED, Font::Body, WS_EX_CLIENTEDGE);
-    Add(2, WC_BUTTONW, L"Browse...", WS_TABSTOP | BS_PUSHBUTTON, X + W - 100, y - 1, 100, 30, ID_IMG_BR);
+    Add(kPageSystem, WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, X, y, W - 110, 28, ID_IMG_ED, Font::Body,
+        WS_EX_CLIENTEDGE);
+    Add(kPageSystem, WC_BUTTONW, L"Browse...", WS_TABSTOP | BS_PUSHBUTTON, X + W - 100, y - 1, 100, 30, ID_IMG_BR);
     y += 40;
-    AddLabel(2, L"Prepared copies (about 3 bytes per image pixel)", X, y, W, 20);
+    AddLabel(kPageSystem, L"Prepared copies (about 3 bytes per image pixel)", X, y, W, 20);
     y += 22;
-    Add(2, WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, X, y, W - 110, 28, ID_CACHE_ED, Font::Body, WS_EX_CLIENTEDGE);
-    Add(2, WC_BUTTONW, L"Browse...", WS_TABSTOP | BS_PUSHBUTTON, X + W - 100, y - 1, 100, 30, ID_CACHE_BR);
+    Add(kPageSystem, WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, X, y, W - 110, 28, ID_CACHE_ED, Font::Body,
+        WS_EX_CLIENTEDGE);
+    Add(kPageSystem, WC_BUTTONW, L"Browse...", WS_TABSTOP | BS_PUSHBUTTON, X + W - 100, y - 1, 100, 30, ID_CACHE_BR);
     y += 42;
-    Add(2, WC_BUTTONW, L"Download NASA's Roman Space Telescope images when they are missing", check, X, y, W, 26,
-        ID_DOWNLOAD);
+    Add(kPageSystem, WC_BUTTONW, L"Download NASA's Roman Space Telescope images when they are missing", check, X, y, W,
+        26, ID_DOWNLOAD);
     y += 30;
-    Add(2, WC_BUTTONW, L"Keep the downloaded TIFFs after preparing them (about 18 GB more)", check, X, y, W, 26,
-        ID_KEEP);
+    Add(kPageSystem, WC_BUTTONW, L"Keep the downloaded TIFFs after preparing them (about 18 GB more)", check, X, y, W,
+        26, ID_KEEP);
     y += 38;
-    AddLabel(2, L"Decoder threads for new images", X, y + 4, 230, 22);
-    AddNumber(2, X + 236, y, 76, ID_THREADS_ED, ID_THREADS_UD, 0, 256);
+    AddLabel(kPageSystem, L"Decoder threads for new images", X, y + 4, 230, 22);
+    AddNumber(kPageSystem, X + 236, y, 76, ID_THREADS_ED, ID_THREADS_UD, 0, 256);
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    AddCaption(2, Fmt(L"0 = automatic (%lu here)", (std::max)(1ul, si.dwNumberOfProcessors / 2)).c_str(), X + 322,
-               y + 5, W - 322, 22, ID_THREADS_NOTE);
+    AddCaption(kPageSystem, Fmt(L"0 = automatic (%lu here)", (std::max)(1ul, si.dwNumberOfProcessors / 2)).c_str(),
+               X + 322, y + 5, W - 322, 22, ID_THREADS_NOTE);
     y += 50;
-    Add(2, WC_LINK,
+    Add(kPageSystem, WC_LINK,
         L"<a id=\"cfg\">Edit config.ini</a>      <a id=\"log\">Open the log</a>      "
         L"<a id=\"img\">Open the images folder</a>",
         WS_TABSTOP, X, y, W, 24, ID_LINKS);
@@ -640,7 +712,7 @@ void SettingsWindow::Paint(HDC dc) {
     SetTextColor(dc, kMuted);
     RECT v{S(22), S(74), S(kSide - 10), S(96)};
     DrawTextW(dc, L"Settings  ·  version " L"" APP_VERSION_TEXT, -1, &v, DT_LEFT | DT_NOPREFIX | DT_SINGLELINE);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < kPageCount; i++) {
         RECT r = NavRect(i);
         if (i == page_) {
             round(r, 8, RGB(255, 255, 255), RGB(226, 229, 236));
@@ -667,10 +739,11 @@ void SettingsWindow::Paint(HDC dc) {
     // Footer separator.
     RECT line{S(kSide), rc.bottom - S(kFoot), rc.right, rc.bottom - S(kFoot) + (std::max)(1, S(1))};
     fill(line, kLine);
-    // Estimate panel on the Motion page.
-    if (page_ == 0 && !panelCtls_.empty()) {
+    // Panel of the page shown: the estimate on the Motion page, the timing on the Overview page.
+    for (auto& p : panels_) {
+        if (p.first != page_) continue;
         RECT pr;
-        GetWindowRect(panelCtls_[0], &pr);
+        GetWindowRect(p.second, &pr);
         MapWindowPoints(nullptr, hwnd_, (POINT*)&pr, 2);
         RECT panel{S(kX0), pr.top - S(12), S(kX0 + kCW), pr.top + S(64)};
         round(panel, 10, kPanelBg, kLine);
@@ -723,6 +796,11 @@ void SettingsWindow::SetUi(const Config& c) {
     SetDlgItemInt(hwnd_, ID_FADE_ED, (UINT)std::lround(c.fadeSeconds), FALSE);
     SetDlgItemInt(hwnd_, ID_HOLD_ED, (UINT)std::lround(c.minSecondsPerImage), FALSE);
     CheckDlgButton(hwnd_, ID_SKIP_EMPTY, c.skipEmpty ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd_, ID_OV_ENABLE, c.overview ? BST_CHECKED : BST_UNCHECKED);
+    SetDlgItemInt(hwnd_, ID_OV_EVERY_ED, (UINT)(std::max)(1, c.overviewEveryPasses), FALSE);
+    SendMessageW(Ctl(ID_OV_ZOOM_CB), CB_SETCURSEL, (WPARAM)(c.overviewZoom >= 8 ? 2 : c.overviewZoom >= 4 ? 1 : 0), 0);
+    SetDlgItemInt(hwnd_, ID_OV_ZOOMSEC_ED, (UINT)std::lround(c.overviewZoomSeconds), FALSE);
+    SetDlgItemInt(hwnd_, ID_OV_HOLD_ED, (UINT)std::lround(c.overviewHoldSeconds), FALSE);
     CheckDlgButton(hwnd_, ID_P_LOCK, c.pauseWhenLocked ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, ID_P_FS, c.pauseWhenFullscreen ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, ID_P_BATT, c.pauseOnBattery ? BST_CHECKED : BST_UNCHECKED);
@@ -736,6 +814,7 @@ void SettingsWindow::SetUi(const Config& c) {
     updating_ = false;
     UpdateEnables();
     UpdateCadence();
+    UpdateOverviewSummary(c);
 }
 
 Config SettingsWindow::FromUi() const {
@@ -766,6 +845,12 @@ Config SettingsWindow::FromUi() const {
     c.fadeSeconds = num(ID_FADE_ED, 0, 30, saved_.fadeSeconds);
     c.minSecondsPerImage = num(ID_HOLD_ED, 0, 86400, saved_.minSecondsPerImage);
     c.skipEmpty = IsDlgButtonChecked(hwnd_, ID_SKIP_EMPTY) == BST_CHECKED;
+    c.overview = IsDlgButtonChecked(hwnd_, ID_OV_ENABLE) == BST_CHECKED;
+    c.overviewEveryPasses = (int)num(ID_OV_EVERY_ED, 1, 64, saved_.overviewEveryPasses);
+    const int zoom = (int)SendMessageW(Ctl(ID_OV_ZOOM_CB), CB_GETCURSEL, 0, 0);
+    c.overviewZoom = zoom == 0 ? 2 : zoom == 1 ? 4 : zoom == 2 ? 8 : saved_.overviewZoom;
+    c.overviewZoomSeconds = num(ID_OV_ZOOMSEC_ED, 1, 60, saved_.overviewZoomSeconds);
+    c.overviewHoldSeconds = num(ID_OV_HOLD_ED, 0, 600, saved_.overviewHoldSeconds);
     c.pauseWhenLocked = IsDlgButtonChecked(hwnd_, ID_P_LOCK) == BST_CHECKED;
     c.pauseWhenFullscreen = IsDlgButtonChecked(hwnd_, ID_P_FS) == BST_CHECKED;
     c.pauseOnBattery = IsDlgButtonChecked(hwnd_, ID_P_BATT) == BST_CHECKED;
@@ -798,7 +883,10 @@ bool SettingsWindow::SamePlayback(const Config& a, const Config& b) {
            a.timeFit == b.timeFit && a.overlap == b.overlap && a.skipEmpty == b.skipEmpty && a.shuffle == b.shuffle &&
            a.randomStart == b.randomStart && a.minSecondsPerImage == b.minSecondsPerImage &&
            a.fadeSeconds == b.fadeSeconds && a.pauseWhenLocked == b.pauseWhenLocked &&
-           a.pauseWhenFullscreen == b.pauseWhenFullscreen && a.pauseOnBattery == b.pauseOnBattery;
+           a.pauseWhenFullscreen == b.pauseWhenFullscreen && a.pauseOnBattery == b.pauseOnBattery &&
+           a.overview == b.overview && a.overviewEveryPasses == b.overviewEveryPasses &&
+           a.overviewZoom == b.overviewZoom && a.overviewZoomSeconds == b.overviewZoomSeconds &&
+           a.overviewHoldSeconds == b.overviewHoldSeconds;
 }
 
 bool SettingsWindow::SameStorage(const Config& a, const Config& b) {
@@ -819,6 +907,12 @@ void SettingsWindow::UpdateEnables() {
     EnableWindow(Ctl(ID_KEEP), IsDlgButtonChecked(hwnd_, ID_DOWNLOAD) == BST_CHECKED);
     SetWindowTextW(Ctl(ID_OVERLAP_VAL),
                    Fmt(L"%d%%", (int)SendMessageW(Ctl(ID_OVERLAP_TB), TBM_GETPOS, 0, 0)).c_str());
+    const bool overview = IsDlgButtonChecked(hwnd_, ID_OV_ENABLE) == BST_CHECKED;
+    for (int id : {ID_OV_EVERY_ED, ID_OV_EVERY_UD, ID_OV_ZOOM_CB, ID_OV_ZOOMSEC_ED, ID_OV_ZOOMSEC_UD, ID_OV_HOLD_ED,
+                   ID_OV_HOLD_UD})
+        EnableWindow(Ctl(id), overview);
+    const int zoom = 2 << (std::max)(0, (int)SendMessageW(Ctl(ID_OV_ZOOM_CB), CB_GETCURSEL, 0, 0));
+    SetWindowTextW(Ctl(ID_OV_ZOOM_NOTE), Fmt(L"an area %d screens wide and %d tall", zoom, zoom).c_str());
 }
 
 void SettingsWindow::UpdateCadence() {
@@ -906,6 +1000,7 @@ void SettingsWindow::Worker() {
             o.passes = t.path.Passes();
             o.coverage = t.path.Coverage();
             o.speed = ChooseCadence(hz_, t.speed, t.atLeast).speed;
+            o.passSeconds = o.passes > 0 && o.speed > 0 ? t.path.Length() / o.passes / o.speed : 0;
             o.seconds = t.seconds;
             o.shown = t.path.Length() > 0 ? t.span / t.path.Length() : 1;
             stale = gen_ != gen;
@@ -967,6 +1062,43 @@ void SettingsWindow::UpdateSummaries() {
     SetWindowTextW(Ctl(ID_LIST_SUMMARY + 100),
                    L"Untick an image to leave it out. Times are for your screen with the Motion settings; "
                    L"“Shown” is the share of the image that its tour puts on screen.");
+    UpdateOverviewSummary(c);
+}
+
+// The timing panel of the Overview page: how long one overview lasts, and how far apart the
+// overviews are on the images in the rotation (every N passes, at the speed of their tours).
+void SettingsWindow::UpdateOverviewSummary(const Config& c) {
+    std::wstring t = L"Off. The view stays at full resolution the whole time.";
+    if (c.overview) {
+        const double each = 2 * c.overviewZoomSeconds + c.overviewHoldSeconds + kOverviewRampSeconds;
+        t = Fmt(L"Each overview lasts about %s.", ShortDuration(each).c_str());
+        HWND lv = Ctl(ID_LIST);
+        int known = 0, fits = 0;
+        double lo = 0, hi = 0;
+        for (size_t i = 0; i < rows_.size() && i < results_.size(); i++) {
+            const RowResult& o = results_[i];
+            if (!o.ok || !ListView_GetCheckState(lv, (int)i)) continue;
+            known++;
+            // No overview on an image under two views wide or tall (BuildOverviewSchedule).
+            if (!(o.passSeconds > 0) || o.w < 2 * viewW_ || o.h < 2 * viewH_) continue;
+            // An image with fewer passes has one overview, on its last pass.
+            const double every = (std::min)(c.overviewEveryPasses, o.passes) * o.passSeconds + each;
+            lo = fits ? (std::min)(lo, every) : every;
+            hi = fits ? (std::max)(hi, every) : every;
+            fits++;
+        }
+        const std::wstring a = ShortDuration(lo), b = ShortDuration(hi);
+        if (!known)
+            t += shownGen_ ? L" No prepared images to estimate how often yet." : L" Calculating how often...";
+        else if (!fits)
+            t += L" The images in the rotation are too small to zoom out on this desktop.";
+        else if (a == b)
+            t += Fmt(L" With the current Motion settings there is one about every %s.", a.c_str());
+        else
+            t += Fmt(L" With the current Motion settings there is one every %s to %s, depending on the image.",
+                     a.c_str(), b.c_str());
+    }
+    SetWindowTextW(Ctl(ID_OV_SUMMARY), t.c_str());
 }
 
 bool SettingsWindow::Apply() {
@@ -975,7 +1107,7 @@ bool SettingsWindow::Apply() {
     for (size_t i = 0; i < rows_.size(); i++) anyEnabled |= ListView_GetCheckState(Ctl(ID_LIST), (int)i) != FALSE;
     if (!rows_.empty() && !anyEnabled) {
         SetStatus(L"Tick at least one image on the Images page.", true);
-        ShowPage(1);
+        ShowPage(kPageImages);
         return false;
     }
     const bool storage = !SameStorage(c, saved_);
@@ -1054,7 +1186,7 @@ LRESULT SettingsWindow::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONDOWN: {
         POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < kPageCount; i++) {
             RECT r = NavRect(i);
             if (PtInRect(&r, p) && i != page_) ShowPage(i);
         }
@@ -1063,7 +1195,7 @@ LRESULT SettingsWindow::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE: {
         POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         int hv = -1;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < kPageCount; i++) {
             RECT r = NavRect(i);
             if (PtInRect(&r, p)) hv = i;
         }
@@ -1234,7 +1366,7 @@ int SettingsWindow::Run() {
     Build();
     Layout();
     SetUi(saved_);
-    ShowPage(0);
+    ShowPage(kPageMotion);
     if (!FindWindowW(CONTROL_CLASS, nullptr))
         SetStatus(L"The wallpaper is not running. Settings are saved for when it starts.");
     ShowWindow(hwnd_, SW_SHOW);

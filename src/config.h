@@ -35,6 +35,14 @@ struct Config {
     bool pauseOnBattery = false; // hold the pan while running on battery power
     bool skipEmpty = true;       // trim passes to the part of the image that has content
     double fadeSeconds = 3.0;    // crossfade between images (0 = cut)
+    // Overview: every overviewEveryPasses passes the pan eases to rest mid-row, zooms out by
+    // overviewZoom to show the passes just toured, holds, zooms back in to the same pixel and
+    // carries on. overview = false leaves the pan exactly as without the feature.
+    bool overview = true;            // key "overview"
+    int overviewEveryPasses = 4;     // 1-64
+    int overviewZoom = 4;            // 2, 4 or 8 (other values round down; > 8 = 8, < 2 = 2)
+    double overviewZoomSeconds = 6;  // each zoom, out and back in (1-60)
+    double overviewHoldSeconds = 8;  // still of the wide view (0-600)
     bool pauseWhenLocked = true; // stop the pan while the session is locked or the display is off
     bool pauseWhenFullscreen = true; // stop drawing (not the clock) while a fullscreen app runs
     int ingestThreads = 0;       // decoder threads for new images; 0 = half the logical CPUs

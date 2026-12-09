@@ -79,6 +79,17 @@ void WriteDefaultConfig(const std::wstring& path) {
         L"skip_empty=1\r\n"
         L"; Crossfade between images, in seconds (0 = cut).\r\n"
         L"fade_seconds=3\r\n"
+        L"; Every few passes, ease to a stop, zoom out to show the passes just toured, hold, then zoom\r\n"
+        L"; back in to the same pixel and carry on (1), or always pan at 1:1 (0).\r\n"
+        L"overview=1\r\n"
+        L"; Passes between overviews (1-64).\r\n"
+        L"overview_every_passes=4\r\n"
+        L"; How far to zoom out: 2, 4 or 8 times.\r\n"
+        L"overview_zoom=4\r\n"
+        L"; Seconds each zoom (out, and back in) takes (1-60).\r\n"
+        L"overview_zoom_seconds=6\r\n"
+        L"; Seconds the zoomed-out view is held (0-600).\r\n"
+        L"overview_hold_seconds=8\r\n"
         L"; Hold the pan while the PC is locked or the display is off.\r\n"
         L"pause_when_locked=1\r\n"
         L"; Stop drawing while a fullscreen game or presentation runs.\r\n"
@@ -161,6 +172,19 @@ Config LoadConfig() {
     c.fadeSeconds = ReadNum(path, S, L"fade_seconds", c.fadeSeconds);
     if (c.fadeSeconds < 0) c.fadeSeconds = 0;
     if (c.fadeSeconds > 30) c.fadeSeconds = 30;
+    c.overview = ReadBool(path, S, L"overview", c.overview);
+    double every = ReadNum(path, S, L"overview_every_passes", c.overviewEveryPasses);
+    if (!(every >= 1)) every = 1;
+    if (every > 64) every = 64;
+    c.overviewEveryPasses = (int)every;
+    const double zoom = ReadNum(path, S, L"overview_zoom", c.overviewZoom);  // round down to 2, 4 or 8
+    c.overviewZoom = zoom >= 8 ? 8 : zoom >= 4 ? 4 : 2;
+    c.overviewZoomSeconds = ReadNum(path, S, L"overview_zoom_seconds", c.overviewZoomSeconds);
+    if (!(c.overviewZoomSeconds >= 1)) c.overviewZoomSeconds = 1;
+    if (c.overviewZoomSeconds > 60) c.overviewZoomSeconds = 60;
+    c.overviewHoldSeconds = ReadNum(path, S, L"overview_hold_seconds", c.overviewHoldSeconds);
+    if (!(c.overviewHoldSeconds >= 0)) c.overviewHoldSeconds = 0;
+    if (c.overviewHoldSeconds > 600) c.overviewHoldSeconds = 600;
     c.pauseWhenLocked = ReadBool(path, S, L"pause_when_locked", c.pauseWhenLocked);
     c.pauseWhenFullscreen = ReadBool(path, S, L"pause_when_fullscreen", c.pauseWhenFullscreen);
     c.ingestThreads = (int)ReadNum(path, S, L"ingest_threads", 0);
@@ -200,6 +224,11 @@ bool SaveConfig(const Config& c) {
     for (auto& n : c.disabledImages) dis += (dis.empty() ? L"" : L"|") + n;
     put(L"disabled_images", dis);
     num(L"fade_seconds", c.fadeSeconds);
+    flag(L"overview", c.overview);
+    num(L"overview_every_passes", c.overviewEveryPasses);
+    num(L"overview_zoom", c.overviewZoom);
+    num(L"overview_zoom_seconds", c.overviewZoomSeconds);
+    num(L"overview_hold_seconds", c.overviewHoldSeconds);
     flag(L"pause_when_locked", c.pauseWhenLocked);
     flag(L"pause_when_fullscreen", c.pauseWhenFullscreen);
     flag(L"pause_on_battery", c.pauseOnBattery);

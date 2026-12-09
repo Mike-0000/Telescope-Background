@@ -1,0 +1,617 @@
+// Overview state machine (see overview.h) and --check-overviews.
+//
+// Positions: the frame loop counts the tour in traveled_ (0..span) and maps it to the path with
+// PosAt (tourStart_ + traveled_, wrapping from the path's end to its start). A stop is a path
+// distance; TourDistance maps it back to the traveled_ value at which the tour reaches it. A
+// stop is a candidate only while its brake start (stop - brake distance) is still ahead of
+// traveled_, so a stop at or behind the current position is never played again, also after a
+// restart, re-plan or cancel (nothing is remembered: the position decides).
+//
+// Brake and launch run per display refresh on the overview clock: the refresh index due is
+// derived from the clock, and the pixels moved are the telescoping sum of OvBrakeAdvance /
+// OvLaunchAdvance over the refreshes passed, so a late or skipped tick never changes where the
+// brake ends: it always adds up to exactly the brake distance.
+#include "overview.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#include "cache.h"
+#include "common.h"
+#include "planner.h"
+#include "renderer.h"
+#include "tour.h"
+
+namespace {
+
+// Display refreshes in `seconds` at refresh period `period` (at least 1).
+int Refreshes(double seconds, double period) {
+    if (!(period > 0)) period = 1.0 / 60;
+    const double n = std::floor(seconds / period + 0.5);
+    return n < 1 ? 1 : n > 1e6 ? 1000000 : (int)n;
+}
+
+// traveled_ value at which a tour starting at path distance tourStart reaches path distance
+// dist on a path of length L: the inverse of App::PosAt.
+double TourDistance(double dist, double tourStart, double L) {
+    const double t = dist - tourStart;
+    return t < 0 ? t + L : t;
+}
+
+bool SameStop(const OvStop& a, const OvStop& b) {
+    return a.dist == b.dist && a.x0 == b.x0 && a.y0 == b.y0 && a.zoom == b.zoom && a.x1 == b.x1 && a.y1 == b.y1;
+}
+
+}  // namespace
+
+Overview::~Overview() { Shutdown(); }
+
+void Overview::Reset(const Config& cfg, const std::wstring& cachePath, const PanPath& path, int viewW, int viewH,
+                     ID3D11Device* device, bool newDevice) {
+    Cancel();
+    gen_ = 0;
+    haveSchedule_ = false;
+    stops_.clear();
+    stop_ = -1;
+    lastTick_ = 0;
+    pausedSince_ = -1;
+    everyPasses_ = cfg.overviewEveryPasses;
+    zoom_ = cfg.overviewZoom;
+    zoomSeconds_ = cfg.overviewZoomSeconds;
+    holdSeconds_ = cfg.overviewHoldSeconds;
+    viewW_ = viewW;
+    viewH_ = viewH;
+    cachePath_ = cachePath;
+    if (device && (newDevice || device != device_)) {
+        if (gpuFailures_) Log(L"Overview: new GPU device; overviews allowed again");
+        device_ = device;
+        gpuFailures_ = 0;
+    }
+    maxTextureDim_ = cfg.overview && device ? OverviewGfx::MaxTextureDim(device) : 0;
+    enabled_ = maxTextureDim_ > 0 && viewW > 0 && viewH > 0 && !cachePath.empty();
+    if (!enabled_) {
+        // Switched off, or a software (WARP) device: a worker left from before stops and closes
+        // its CacheImage. Only waiting for the renderer's device: the thread is kept (no stop /
+        // start churn), the next Reset with a device plans again.
+        const bool waitingForDevice = cfg.overview && !device;
+        if (worker_.Started() && !waitingForDevice) worker_.Shutdown();
+        return;
+    }
+    OvScheduleParams p;
+    p.viewW = viewW;
+    p.viewH = viewH;
+    p.everyPasses = everyPasses_;
+    p.maxZoom = zoom_;
+    p.maxBytes = kOvStageBudget;
+    p.maxTextureDim = maxTextureDim_;
+    p.skipEmpty = cfg.skipEmpty;
+    gen_ = worker_.Plan(cachePath, OvPathFrom(path), p);
+}
+
+bool Overview::Poll(double now, bool paused, bool fullscreen) {
+    if (!enabled_) return false;
+    if (!paused) pausedSince_ = -1;
+    else if (pausedSince_ < 0) pausedSince_ = now;
+    const bool longPause = paused && now - pausedSince_ > kOvMaxTickGap;
+    if (!fullscreen && !longPause) return false;
+    if (Active()) {
+        Log(L"Overview cancelled: %s", fullscreen ? L"fullscreen app" : L"paused");
+        Cancel();
+        return true;  // the picture may be zoomed or mid-brake: redraw it at 1:1
+    }
+    if (stop_ >= 0) {  // a staged (or staging) wide view nobody will see soon
+        worker_.Cancel();
+        stop_ = -1;
+    }
+    return false;
+}
+
+OverviewStep Overview::Tick(const OverviewHost& host, double now) {
+    if (!enabled_) return OverviewStep{};
+    const double gap = lastTick_ > 0 ? now - lastTick_ : 0;
+    lastTick_ = now;
+    if (gap > kOvMaxTickGap) {
+        // Asleep, locked or paused for a long time: back to 1:1 and free the memory.
+        if (Active()) Log(L"Overview cancelled: no frame for %.0f s", gap);
+        Cancel();
+    }
+    hostN_ = (std::max)(1, host.frameN);
+    hostPeriod_ = host.period > 0 ? host.period : 1.0 / 60;
+    // Ticks come every refresh while EveryRefresh(), else every frameN-th: a whole beat counts.
+    const double dt = (std::min)((std::max)(gap, 0.0), (std::max)(kOvMaxDt, (hostN_ + 1) * hostPeriod_));
+
+    if (host.fullscreen || host.occluded || !host.visible || !host.renderer || host.fading) {
+        if (Active()) {
+            Log(L"Overview cancelled: %s", host.fullscreen ? L"fullscreen app"
+                                           : host.occluded ? L"desktop covered"
+                                           : host.fading   ? L"crossfade"
+                                                           : L"wallpaper not visible");
+            Cancel();
+        } else if (stop_ >= 0) {
+            worker_.Cancel();  // free a staged wide view nobody would see
+            stop_ = -1;
+        }
+        return OverviewStep{};
+    }
+
+    switch (phase_) {
+    case OvPhase::Idle: return TickIdle(host);
+
+    case OvPhase::Brake: {
+        clock_ += dt;
+        const int adv = ProfileAdvance(false);
+        if (profileI_ >= profileN_) {  // this advance lands exactly on the stop
+            phase_ = OvPhase::Settle;
+            clock_ = 0;
+            uploaded_ = -1;
+        }
+        return OverviewStep{true, adv};
+    }
+
+    case OvPhase::Settle: {
+        // Still at exact 1:1. One GPU step per tick: create the objects, then one level each.
+        clock_ += dt;
+        Renderer& r = *host.renderer;
+        HRESULT hr = S_OK;
+        if (!r.Device() || r.Width() != viewW_ || r.Height() != viewH_) {
+            hr = E_UNEXPECTED;
+        } else if (uploaded_ < 0) {
+            hr = gfx_.Init(r.Device(), viewW_, viewH_);
+            if (SUCCEEDED(hr)) uploaded_ = 0;
+        } else if (uploaded_ <= layout_.K) {
+            hr = staged_ && gfx_.SameDevice(r.Device()) ? gfx_.Upload(*staged_, uploaded_) : E_UNEXPECTED;
+            if (SUCCEEDED(hr) && ++uploaded_ > layout_.K) staged_.reset();  // on the GPU now
+        }
+        if (SUCCEEDED(hr) && uploaded_ > layout_.K && !gfx_.Ready()) hr = E_UNEXPECTED;
+        if (FAILED(hr)) {
+            LeaveZoom(L"GPU setup failed", hr);
+            return OverviewStep{true, 0};
+        }
+        if (uploaded_ > layout_.K && clock_ >= kOvSettleSeconds) {
+            // Carry what this tick overshot (at most its dt, also when the uploads ran late).
+            clock_ = (std::min)(clock_ - kOvSettleSeconds, dt);
+            phase_ = OvPhase::ZoomOut;
+        }
+        return OverviewStep{true, 0};
+    }
+
+    case OvPhase::ZoomOut: {
+        clock_ += dt;
+        const double zs = zoomSeconds_ > 0 ? zoomSeconds_ : 1;
+        if (clock_ >= zs) {
+            clock_ -= zs;
+            phase_ = OvPhase::Hold;
+            SetScale(play_.zoom);  // the hold still: one frame, then nothing until the zoom in
+        } else {
+            SetScale(OvZoomScale(play_.zoom, clock_ / zs));
+        }
+        return OverviewStep{true, 0};
+    }
+
+    case OvPhase::Hold:
+        clock_ += dt;
+        SetScale(play_.zoom);
+        if (clock_ >= holdSeconds_) {
+            clock_ = (std::max)(0.0, clock_ - holdSeconds_);
+            phase_ = OvPhase::ZoomIn;
+        }
+        return OverviewStep{true, 0};
+
+    case OvPhase::ZoomIn: {
+        clock_ += dt;
+        const double zs = zoomSeconds_ > 0 ? zoomSeconds_ : 1;
+        if (clock_ >= zs) {
+            // Land: the normal Compose path draws the exact 1:1 view at the stop from this
+            // frame on (Zoomed() is false; App::Render redraws in full after a zoomed frame).
+            phase_ = OvPhase::Land;
+            clock_ -= zs;
+            scale_ = 1;
+            wantFrame_ = false;
+            gfx_.Release();
+            staged_.reset();
+        } else {
+            SetScale(OvZoomScale(play_.zoom, 1 - clock_ / zs));
+        }
+        return OverviewStep{true, 0};
+    }
+
+    case OvPhase::Land: {
+        clock_ += dt;
+        if (clock_ < kOvLandSeconds) return OverviewStep{true, 0};
+        const double carry = clock_ - kOvLandSeconds;
+        StartLaunch();
+        clock_ = carry;  // the launch's refresh count starts where the landing ended
+        return LaunchStep();
+    }
+
+    case OvPhase::Launch:
+        clock_ += dt;
+        return LaunchStep();
+    }
+    return OverviewStep{};
+}
+
+OverviewStep Overview::TickIdle(const OverviewHost& host) {
+    if (!haveSchedule_) {
+        if (!worker_.Schedule(gen_, &stops_)) return OverviewStep{};
+        haveSchedule_ = true;
+        Log(L"Overview: %zu stop%s planned", stops_.size(), stops_.size() == 1 ? L"" : L"s");
+    }
+    if (stops_.empty() || host.paused || host.pathLength <= 0) return OverviewStep{};
+    if (Broken()) {  // GPU setup failed twice on this device: no staging, no stops
+        if (stop_ >= 0) {
+            worker_.Cancel();
+            stop_ = -1;
+        }
+        return OverviewStep{};
+    }
+
+    const int frameN = (std::max)(1, host.frameN);
+    const int step = (std::max)(1, host.step);
+    const double period = host.period > 0 ? host.period : 1.0 / 60;
+    const double v = (double)step / frameN;  // cruise pixels per refresh
+    const double pxPerSec = v / period;
+    const int nB = Refreshes(kOvBrakeSeconds, period), nL = Refreshes(kOvLaunchSeconds, period);
+    const int rB = OvBrakeDistance(v, nB);  // decelerating linearly from v to rest
+    const int rL = OvBrakeDistance(v, nL);  // the launch mirrors it
+    const int rMax = rB + step - 1;         // the brake actually covers rB .. rB + step - 1 px
+    const double T = host.traveled;
+
+    // The next stop whose brake start lies ahead (in tour order, so a wrap is handled).
+    int next = -1;
+    double tNext = 0;
+    for (size_t i = 0; i < stops_.size(); i++) {
+        const OvStop& s = stops_[i];
+        const double t = TourDistance(s.dist, host.tourStart, host.pathLength);
+        if (t - rB < T) continue;                                   // at or behind us: never replayed
+        if (t + rL + kOvTailSeconds * pxPerSec > host.span) continue;  // the tour ends too soon after
+        // Brake and launch stay on the stop's pass (a cut can sit exactly at passEnd), for any
+        // brake length the decision below can pick: otherwise it would be staged in vain.
+        if (s.dist - rMax < s.passStart || s.dist + rL >= s.passEnd) continue;
+        if (next < 0 || t < tNext) {
+            next = (int)i;
+            tNext = t;
+        }
+    }
+    if (stop_ >= 0 && next != stop_) {  // the stop being staged is not the next any more
+        worker_.Cancel();
+        stop_ = -1;
+    }
+    if (next < 0) return OverviewStep{};
+
+    const OvStop st = stops_[(size_t)next];
+    const double tb = tNext - rB;  // where the brake must begin (>= T)
+    const double lead = st.zoom >= 8 ? kOvStageLeadSeconds8x : kOvStageLeadSeconds;
+    if (tb - T <= lead * pxPerSec) {
+        worker_.Stage(gen_, next);  // no-op while queued / running / ready / failed
+        stop_ = next;
+    }
+    if (T + step <= tb) return OverviewStep{};  // the next cruise step does not pass the brake start yet
+
+    // Braking must begin now: from T, covering r = stop - T (rB <= r < rB + step) pixels.
+    const double rd = tNext - T, r = std::floor(rd + 0.5);
+    const OvStageState state = worker_.StageState(gen_, next);
+    std::unique_ptr<OvStaged> staged;
+    const wchar_t* why = nullptr;
+    if (std::fabs(rd - r) > 1e-6 || std::fabs(host.distance + r - st.dist) > 1e-6 || st.dist - r < st.passStart)
+        why = L"the brake does not fit";
+    else if (!(staged = worker_.TakeStaged(gen_, next)))
+        why = state == OvStageState::Failed ? L"its wide view could not be built" : L"its wide view was not ready";
+    else if (!SameStop(staged->stop, st) || staged->layout.K < 1)
+        why = L"stale wide view";
+    if (why) {
+        Log(L"Overview: cruising through stop %d (%s)", next + 1, why);
+        worker_.Cancel();
+        stop_ = -1;
+        return OverviewStep{};
+    }
+
+    staged_ = std::move(staged);
+    layout_ = staged_->layout;
+    play_ = st;
+    phase_ = OvPhase::Brake;
+    clock_ = 0;
+    scale_ = 1;
+    wantFrame_ = false;
+    uploaded_ = -1;
+    profileR_ = (int)r;
+    profileN_ = nB;
+    profileI_ = 0;
+    // The brake takes over from the last cruise step, frameN refreshes ago: this tick is its
+    // frameN-th refresh, and with the cruise bias its first advance is exactly one step.
+    profileI0_ = (std::min)(frameN, nB);
+    profilePeriod_ = period;
+    launchR_ = rL;
+    launchN_ = nL;
+    cruiseStep_ = step;
+    cruiseN_ = frameN;
+    Log(L"Overview: stop %d of %zu, %dx, braking %d px to (%d, %d)", next + 1, stops_.size(), st.zoom, profileR_,
+        st.x0, st.y0);
+    const int adv = ProfileAdvance(false);
+    if (profileI_ >= profileN_) {
+        phase_ = OvPhase::Settle;
+        clock_ = 0;
+    }
+    return OverviewStep{true, adv};
+}
+
+int Overview::ProfileAdvance(bool launch) {
+    const double due = profileI0_ + std::floor(clock_ / profilePeriod_ + 0.5);
+    const int i = due >= profileN_ ? profileN_ : (int)due;
+    int adv = 0;
+    // Telescoping: the refreshes profileI_+1 .. i each counted once, so the advances of the
+    // whole phase sum to target(N) - target(0) = profileR_ exactly.
+    for (int j = profileI_ + 1; j <= i; j++)
+        adv += launch ? OvLaunchAdvance(profileR_, j, profileN_, cruiseStep_, cruiseN_)
+                      : OvBrakeAdvance(profileR_, j, profileN_, cruiseStep_, cruiseN_);
+    if (i > profileI_) profileI_ = i;
+    return adv;
+}
+
+void Overview::StartLaunch() {
+    phase_ = OvPhase::Launch;
+    clock_ = 0;
+    profileR_ = launchR_;
+    profileN_ = (std::max)(1, launchN_);
+    profileI_ = 0;
+    profileI0_ = 1;
+}
+
+OverviewStep Overview::LaunchStep() {
+    const int adv = ProfileAdvance(true);
+    if (profileI_ >= profileN_) {
+        // Back at cruise speed. The launch (the biased brake mirrored) moves its pixels on the
+        // refreshes N + 1 - k * cruiseN_, so the first cruise step belongs on refresh N + 1:
+        // the next tick, one refresh on, pans by step_ again.
+        phase_ = OvPhase::Idle;
+        clock_ = 0;
+        stop_ = -1;
+        play_ = OvStop{};
+        layout_ = OvLayout{};
+        profileR_ = profileN_ = profileI_ = profileI0_ = 0;
+    }
+    return OverviewStep{true, adv};
+}
+
+void Overview::LeaveZoom(const wchar_t* why, HRESULT hr) {
+    Log(L"Overview: %s (%08lx); back to 1:1", why, (unsigned long)hr);
+    if (++gpuFailures_ == kOvMaxGpuFailures)
+        Log(L"Overview: off on this GPU device after %d failures (until the device changes)", gpuFailures_);
+    gfx_.Release();
+    staged_.reset();
+    scale_ = 1;
+    wantFrame_ = false;
+    uploaded_ = -1;
+    StartLaunch();  // the view is at rest on the stop: accelerate back, as after a landing
+}
+
+void Overview::SetScale(double s) {
+    if (s != scale_) {
+        scale_ = s;
+        wantFrame_ = true;
+    }
+}
+
+bool Overview::Active() const { return phase_ != OvPhase::Idle; }
+
+bool Overview::EveryRefresh() const {
+    // Still phases tick at the loop's frameN cadence (Tick counts a whole beat of dt). Two
+    // beats before such a phase ends, ticks go back to every refresh: App::ScheduleNextFrame
+    // asks before the tick that ends the phase, so that tick is then followed one refresh
+    // later and the next phase (zoom, launch) starts on the next vblank.
+    const double ahead = 2.0 * hostN_ * hostPeriod_;
+    switch (phase_) {
+    case OvPhase::Idle: return false;
+    case OvPhase::Settle: return uploaded_ <= layout_.K || clock_ + ahead >= kOvSettleSeconds;  // uploads: 1 per tick
+    case OvPhase::Hold: return clock_ + ahead >= holdSeconds_;  // its one frame came with the zoom out's last tick
+    case OvPhase::Land: return clock_ + ahead >= kOvLandSeconds;  // its frame came with the zoom in's last tick
+    case OvPhase::Brake:
+    case OvPhase::ZoomOut:
+    case OvPhase::ZoomIn:
+    case OvPhase::Launch: return true;
+    }
+    return true;
+}
+
+bool Overview::Zoomed() const {
+    return phase_ == OvPhase::ZoomOut || phase_ == OvPhase::Hold || phase_ == OvPhase::ZoomIn;
+}
+
+bool Overview::WantsFrame() const { return wantFrame_ && Zoomed(); }
+
+HRESULT Overview::Draw(Renderer& renderer) {
+    if (!Zoomed()) return E_UNEXPECTED;
+    if (!gfx_.SameDevice(renderer.Device()) || !gfx_.Ready() || renderer.Width() != viewW_ ||
+        renderer.Height() != viewH_) {
+        LeaveZoom(L"renderer changed", DXGI_ERROR_DEVICE_REMOVED);
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    const OvFrame f = FrameAt(play_, layout_, viewW_, viewH_, scale_);
+    const HRESULT hr = renderer.DrawExternal([this, &f](ID3D11DeviceContext* ctx, ID3D11Texture2D* back) {
+        return f.hold ? gfx_.CopyHold(ctx, back) : gfx_.Render(ctx, back, f);
+    });
+    if (FAILED(hr)) {
+        LeaveZoom(L"drawing failed", hr);
+        return hr;
+    }
+    wantFrame_ = false;
+    return hr;
+}
+
+void Overview::Cancel() {
+    phase_ = OvPhase::Idle;
+    clock_ = 0;
+    profileR_ = profileN_ = profileI_ = profileI0_ = 0;
+    uploaded_ = -1;
+    scale_ = 1;
+    wantFrame_ = false;
+    staged_.reset();
+    layout_ = OvLayout{};
+    play_ = OvStop{};
+    stop_ = -1;
+    gfx_.Release();
+    worker_.Cancel();
+}
+
+void Overview::Shutdown() {
+    Cancel();
+    worker_.Shutdown();
+    enabled_ = false;
+    haveSchedule_ = false;
+    stops_.clear();
+}
+
+const wchar_t* Overview::StatusName() const {
+    if (!enabled_ || (phase_ == OvPhase::Idle && Broken())) return L"off";
+    switch (phase_) {
+    case OvPhase::Idle: return L"idle";
+    case OvPhase::Brake: return L"brake";
+    case OvPhase::Settle: return L"settle";
+    case OvPhase::ZoomOut: return L"zoom_out";
+    case OvPhase::Hold: return L"hold";
+    case OvPhase::ZoomIn: return L"zoom_in";
+    case OvPhase::Land: return L"land";
+    case OvPhase::Launch: return L"launch";
+    }
+    return L"idle";
+}
+
+OvPath OvPathFrom(const PanPath& path) {
+    OvPath out;
+    out.points.resize(path.Points());
+    for (size_t i = 0; i < out.points.size(); i++) {
+        OvPoint& p = out.points[i];
+        path.Point(i, &p.x, &p.y, &p.jump, &p.dist);
+    }
+    out.rows.reserve(path.Rows().size());
+    for (const auto& r : path.Rows()) out.rows.push_back(OvRow{r.y, r.xa, r.xb});
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------
+// --check-overviews [W H]
+
+int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& sources) {
+    const Config cfg = LoadConfig();
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (argc >= 4) {
+        vw = _wtoi(argv[2]);
+        vh = _wtoi(argv[3]);
+    }
+    if (vw <= 0 || vh <= 0) {
+        printf("Bad view size %dx%d\n", vw, vh);
+        return 1;
+    }
+    const double hz = DisplayRefreshHz();
+    printf("View %dx%d at %.2f Hz; overview=%d, every %d passes, zoom %dx, zoom %.1f s, hold %.1f s%s\n", vw, vh, hz,
+           cfg.overview ? 1 : 0, cfg.overviewEveryPasses, cfg.overviewZoom, cfg.overviewZoomSeconds,
+           cfg.overviewHoldSeconds, cfg.overview ? "" : " (off in config.ini: checking the plan anyway)");
+    int failures = 0;
+    for (const auto& src : sources) {
+        const std::string name = WideToUtf8(FileNameOf(src));
+        const std::wstring cp = CachePathFor(cfg.cacheDir, src);
+        CacheImage c;
+        std::string err;
+        if (!CacheIsValid(cp, src) || !c.Open(cp, &err)) {
+            printf("%s: not prepared\n", name.c_str());
+            continue;
+        }
+        // The path exactly as the wallpaper plans it (App::PlanFor + PlanTour).
+        PlanParams pp;
+        pp.imageW = (int)c.Width();
+        pp.imageH = (int)c.Height();
+        pp.viewW = vw;
+        pp.viewH = vh;
+        pp.map = c.Map().data();
+        pp.mapW = (int)c.MapW();
+        pp.mapH = (int)c.MapH();
+        pp.mapBlock = MAP_BLOCK;
+        pp.overlap = cfg.overlap;
+        pp.skipEmpty = cfg.skipEmpty;
+        Tour t;
+        PlanTour(cfg, pp, hz, &t);
+        const PanPath& path = t.path;
+
+        OvMap m;
+        m.map = c.Map().empty() ? nullptr : c.Map().data();
+        m.mapW = (int)c.MapW();
+        m.mapH = (int)c.MapH();
+        m.block = (int)MAP_BLOCK;
+        m.imageW = (int)c.Width();
+        m.imageH = (int)c.Height();
+        m.skipEmpty = cfg.skipEmpty;
+        const std::vector<OvStop> stops = BuildOverviewSchedule(OvPathFrom(path), m, vw, vh, cfg.overviewEveryPasses,
+                                                                cfg.overviewZoom, kOvStageBudget, kOvMaxTextureDim);
+
+        // Brake / launch at this image's cruise speed (as Overview::TickIdle computes them).
+        const Cadence cad = ChooseCadence(hz, t.speed, t.atLeast);
+        const double period = 1.0 / hz, v = (double)cad.step / (std::max)(1, cad.n);
+        const int rB = OvBrakeDistance(v, Refreshes(kOvBrakeSeconds, period));
+        const int rL = OvBrakeDistance(v, Refreshes(kOvLaunchSeconds, period));
+
+        // Independent checks: the raw validity map (not OvValidity) and PanPath itself.
+        const int W = (int)c.Width(), H = (int)c.Height(), B = (int)MAP_BLOCK;
+        const int mw = (int)c.MapW(), mh = (int)c.MapH();
+        const bool useMap = cfg.skipEmpty && !c.Map().empty() && mw > 0 && mh > 0;
+        int bad = 0, byZoom[9] = {}, playable = 0, prevBlock = -1;
+        double prevDist = -1;
+        size_t maxBytes = 0;
+        for (size_t i = 0; i < stops.size(); i++) {
+            const OvStop& s = stops[i];
+            std::string why;
+            const int Z = s.zoom;
+            if (Z != 2 && Z != 4 && Z != 8) why += " zoom";
+            if (Z > cfg.overviewZoom) why += " zoom>setting";
+            const long long W1 = (long long)Z * vw, H1 = (long long)Z * vh;
+            if (s.x1 < 0 || s.y1 < 0 || s.x1 + W1 > W || s.y1 + H1 > H) why += " R1-outside-image";
+            if (s.x0 < s.x1 || s.y0 < s.y1 || s.x0 + vw > s.x1 + W1 || s.y0 + vh > s.y1 + H1) why += " R0-not-in-R1";
+            if (useMap && why.empty()) {
+                const int bx0 = s.x1 / B, by0 = s.y1 / B;
+                const int bx1 = (std::min)((int)((s.x1 + W1 - 1) / B), mw - 1);
+                const int by1 = (std::min)((int)((s.y1 + H1 - 1) / B), mh - 1);
+                long long invalid = 0;
+                for (int by = by0; by <= by1; by++)
+                    for (int bx = bx0; bx <= bx1; bx++) invalid += c.Map()[(size_t)by * mw + bx] < 128;
+                if (invalid) why += " " + std::to_string(invalid) + "-invalid-blocks";
+            }
+            if (!(s.passStart < s.dist && s.dist < s.passEnd)) why += " not-mid-pass";
+            int x = 0, y = 0;
+            path.AtPixel(s.dist, &x, &y);
+            if (x != s.x0 || y != s.y0) why += " AtPixel(" + std::to_string(x) + "," + std::to_string(y) + ")";
+            if (s.passEnd - s.passStart >= 2) {
+                int xa, ya, xb, yb;
+                path.AtPixel(s.passStart + 1, &xa, &ya);
+                path.AtPixel(s.passEnd - 1, &xb, &yb);
+                if (ya != s.y0 || yb != s.y0) why += " pass-not-horizontal";
+            }
+            if (path.CrossesJump(s.passStart, s.passEnd - 0.5)) why += " jump-in-pass";
+            if (s.dist <= prevDist || s.block <= prevBlock) why += " order";
+            const OvLayout lay = LayoutFor(s, vw, vh);
+            const size_t bytes = OvLayoutBytes(lay);
+            if (bytes > kOvStageBudget || OvLayoutMaxDim(lay) > kOvMaxTextureDim) why += " stage-too-big";
+            maxBytes = (std::max)(maxBytes, bytes);
+            prevDist = s.dist;
+            prevBlock = s.block;
+            if (Z >= 0 && Z <= 8) byZoom[Z]++;
+            if (s.dist - (rB + cad.step - 1) >= s.passStart && s.dist + rL < s.passEnd) playable++;  // as TickIdle
+            if (!why.empty()) {
+                bad++;
+                printf("  %s stop %zu (block %d, row %d, %dx) at %.0f px:%s\n", name.c_str(), i + 1, s.block, s.row, Z,
+                       s.dist, why.c_str());
+            }
+        }
+        const int passes = (int)path.Rows().size();
+        const int every = (std::max)(1, (std::min)(cfg.overviewEveryPasses, passes));
+        const int blocks = passes > 0 ? passes / every : 0;
+        printf("%-34s %d passes, %d blocks: %zu overviews (8x %d, 4x %d, 2x %d), %d blocks without; "
+               "brake/launch fit %d of %zu at %.1f px/s; largest stage %.0f MB; %d failed checks\n",
+               name.c_str(), passes, blocks, stops.size(), byZoom[8], byZoom[4], byZoom[2],
+               blocks - (int)stops.size(), playable, stops.size(), cad.speed, maxBytes / 1048576.0, bad);
+        if (bad) failures++;
+    }
+    printf(failures ? "FAIL\n" : "PASS\n");
+    return failures ? 1 : 0;
+}

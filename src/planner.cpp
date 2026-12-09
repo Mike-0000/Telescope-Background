@@ -7,9 +7,12 @@
 void PanPath::Build(const PlanParams& p) {
     pts_.clear();
     cum_.clear();
+    rows_.clear();
     passes_ = 0;
     coverage_ = 0;
     clean_ = true;
+    sideways_ = turns_ = 0;
+    trimmed_ = 0;
     const int W = p.imageW, H = p.imageH, w = p.viewW, h = p.viewH;
     if (W <= 0 || H <= 0 || w <= 0 || h <= 0) {
         pts_ = {{0, 0, false}};
@@ -110,7 +113,99 @@ void PanPath::Build(const PlanParams& p) {
         passes.push_back(ps);
     }
 
-    // Coverage: usable blocks (inside a valid view position's footprint) seen by the passes.
+    // Serpentine route with axis-aligned connectors that stay inside the usable area.
+    // Prefix counts of unusable positions along each block column and block row.
+    std::vector<int> colBad((size_t)nX * (nY + 1), 0), rowBad((size_t)nY * (nX + 1), 0);
+    for (int by = 0; by < nY; by++)
+        for (int bx = 0; bx < nX; bx++) {
+            const int b = OK(bx, by) ? 0 : 1;
+            colBad[(size_t)bx * (nY + 1) + by + 1] = colBad[(size_t)bx * (nY + 1) + by] + b;
+            rowBad[(size_t)by * (nX + 1) + bx + 1] = rowBad[(size_t)by * (nX + 1) + bx] + b;
+        }
+    auto colClear = [&](int bx, int ya, int yb) {  // positions in blocks ya..yb (either order)
+        if (ya > yb) std::swap(ya, yb);
+        return colBad[(size_t)bx * (nY + 1) + yb + 1] == colBad[(size_t)bx * (nY + 1) + ya];
+    };
+    auto rowClear = [&](int by, int xa, int xb) {
+        if (xa > xb) std::swap(xa, xb);
+        return rowBad[(size_t)by * (nX + 1) + xb + 1] == rowBad[(size_t)by * (nX + 1) + xa];
+    };
+    bool leftToRight = true;
+    for (size_t k = 0; k < passes.size(); k++) {
+        const Pass& ps = passes[k];
+        int xs = leftToRight ? ps.xa : ps.xb, xe = leftToRight ? ps.xb : ps.xa;
+        if (k == 0) {
+            pts_.push_back({xs, ps.y, false});
+        } else {
+            const Pass& pr = passes[k - 1];
+            // Connector: go down at the end of the row as far as the usable area allows
+            // (first, so the view never runs back along the row it just showed), then across
+            // at that height to a column that is clear down to the next row, then down. The
+            // deepest such stop wins. A stop at the old row's height means going across first.
+            const int sy = ps.y >= pr.y ? 1 : -1;
+            const int b0 = pr.y / B, b1 = ps.y / B;
+            const int lo = ps.xa, hi = ps.xb;  // the next row's run: reached by going across
+            auto connect = [&](int xEnd, int* yM, int* bestX) {
+                const int cA = xEnd / B;
+                for (int bm = b1;; bm -= sy) {
+                    if (colClear(cA, b0, bm)) {
+                        long long bestCost = -1;
+                        for (int bx = lo / B; bx <= hi / B; bx++) {
+                            if (!colClear(bx, bm, b1) || !rowClear(bm, cA, bx)) continue;
+                            const int x = (std::min)((std::max)(xEnd, (std::max)(bx * B, lo)), (std::min)(xHi(bx), hi));
+                            const long long cost = std::llabs((long long)x - xEnd) + std::llabs((long long)x - xs);
+                            if (bestCost < 0 || cost < bestCost) { bestCost = cost; *bestX = x; }
+                        }
+                        if (bestCost >= 0) {
+                            *yM = bm == b1 ? ps.y : bm == b0 ? pr.y : sy > 0 ? (std::min)(yHi(bm), ps.y) : bm * B;
+                            return true;
+                        }
+                    }
+                    if (bm == b0) return false;
+                }
+            };
+            int xEnd = pts_.back().x, yM = pr.y, bestX = xEnd;
+            bool found = connect(xEnd, &yM, &bestX);
+            // Margin right below where the row ended: end the row early instead, at the
+            // nearest column from which the view can go down at least one block.
+            const size_t np = pts_.size();
+            if (found && yM == pr.y && bestX != xEnd && b0 != b1 && np >= 2 && !pts_[np - 1].jump &&
+                pts_[np - 2].y == pr.y) {
+                const int xStart = pts_[np - 2].x, dir = xStart < xEnd ? -1 : 1;  // toward the row start
+                for (int c = xEnd / B;; c += dir) {
+                    const int x = (std::min)((std::max)(xEnd, c * B), xHi(c));
+                    const int xc = dir < 0 ? (std::max)(x, xStart) : (std::min)(x, xStart);
+                    int y2 = pr.y, x2 = xc;
+                    if (colClear(c, b0, b0 + sy) && connect(xc, &y2, &x2) && y2 != pr.y) {
+                        trimmed_ += std::abs(xEnd - xc);
+                        if (xc >= pr.xa && xc <= pr.xb) (dir < 0 ? passes[k - 1].xb : passes[k - 1].xa) = xc;
+                        if (xc == xStart) pts_.pop_back();
+                        else pts_.back().x = xc;
+                        xEnd = xc;
+                        yM = y2;
+                        bestX = x2;
+                        break;
+                    }
+                    if (c == xStart / B) break;
+                }
+            }
+            if (found) {
+                turns_++;
+                if (yM == pr.y && bestX != xEnd) sideways_++;
+                if (yM != pr.y) pts_.push_back({xEnd, yM, false});
+                if (bestX != xEnd) pts_.push_back({bestX, yM, false});
+                if (ps.y != yM) pts_.push_back({bestX, ps.y, false});
+                if (xs != bestX) pts_.push_back({xs, ps.y, false});
+            } else {
+                pts_.push_back({xs, ps.y, true});  // separate area: cut (crossfade) to it
+            }
+        }
+        if (xe != xs) pts_.push_back({xe, ps.y, false});
+        leftToRight = !leftToRight;
+        passes_++;
+    }
+    // Coverage: usable blocks (inside a valid view position's footprint) seen by the passes
+    // (as shortened by the route).
     {
         // Usable blocks: the union of every valid position's footprint, summed with a 2D
         // difference array (one pass over the positions instead of one per footprint block).
@@ -146,42 +241,8 @@ void PanPath::Build(const PlanParams& p) {
         }
         coverage_ = u ? (double)s / u : 1.0;
     }
+    for (const auto& ps : passes) rows_.push_back({ps.y, ps.xa, ps.xb});
 
-    // Serpentine route with axis-aligned connectors that stay inside the usable area.
-    bool leftToRight = true;
-    for (size_t k = 0; k < passes.size(); k++) {
-        const Pass& ps = passes[k];
-        int xs = leftToRight ? ps.xa : ps.xb, xe = leftToRight ? ps.xb : ps.xa;
-        if (k == 0) {
-            pts_.push_back({xs, ps.y, false});
-        } else {
-            const Pass& pr = passes[k - 1];
-            int xPrevEnd = pts_.back().x;
-            // Column for the vertical move: inside both rows' runs, valid all the way.
-            int lo = (std::max)(pr.xa, ps.xa), hi = (std::min)(pr.xb, ps.xb);
-            int bestX = INT32_MIN;
-            long long bestCost = -1;
-            int by0 = (std::min)(pr.y, ps.y) / B, by1 = (std::max)(pr.y, ps.y) / B;
-            for (int bx = lo / B; lo <= hi && bx <= hi / B; bx++) {
-                bool clear = true;
-                for (int by = by0; by <= by1 && clear; by++) clear = OK(bx, by);
-                if (!clear) continue;
-                int x = (std::min)((std::max)(xPrevEnd, (std::max)(bx * B, lo)), (std::min)(xHi(bx), hi));
-                long long cost = std::llabs((long long)x - xPrevEnd) + std::llabs((long long)x - xs);
-                if (bestCost < 0 || cost < bestCost) { bestCost = cost; bestX = x; }
-            }
-            if (bestCost >= 0) {
-                if (bestX != xPrevEnd) pts_.push_back({bestX, pr.y, false});
-                pts_.push_back({bestX, ps.y, false});
-                if (xs != bestX) pts_.push_back({xs, ps.y, false});
-            } else {
-                pts_.push_back({xs, ps.y, true});  // separate area: cut (crossfade) to it
-            }
-        }
-        if (xe != xs) pts_.push_back({xe, ps.y, false});
-        leftToRight = !leftToRight;
-        passes_++;
-    }
     cum_.resize(pts_.size());
     cum_[0] = 0;
     for (size_t i = 1; i < pts_.size(); i++)
@@ -216,7 +277,7 @@ void PanPath::AtPixel(double s, int* x, int* y) const {
         return;
     }
     size_t i = Segment(s);
-    const Point &a = pts_[i], &b = pts_[i + 1];
+    const Waypoint &a = pts_[i], &b = pts_[i + 1];
     int t = (int)std::floor(s - cum_[i] + 1e-9);
     if (b.jump) t = 0;
     *x = a.x + (b.x > a.x ? t : (b.x < a.x ? -t : 0));
@@ -227,4 +288,13 @@ bool PanPath::CrossesJump(double s0, double s1) const {
     for (size_t i = 1; i < pts_.size(); i++)
         if (pts_[i].jump && cum_[i] > s0 && cum_[i] <= s1) return true;
     return false;
+}
+
+void PanPath::Point(size_t i, int* x, int* y, bool* jump, double* dist) const {
+    if (i >= pts_.size()) i = pts_.empty() ? 0 : pts_.size() - 1;
+    if (pts_.empty()) { *x = *y = 0; *jump = false; *dist = 0; return; }
+    *x = pts_[i].x;
+    *y = pts_[i].y;
+    *jump = pts_[i].jump;
+    *dist = i < cum_.size() ? cum_[i] : 0;
 }

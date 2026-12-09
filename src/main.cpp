@@ -24,6 +24,7 @@
 #include "desktop.h"
 #include "download.h"
 #include "install.h"
+#include "overview.h"
 #include "planner.h"
 #include "renderer.h"
 #include "settings_ui.h"
@@ -183,6 +184,9 @@ private:
     double PosAt(double traveled) const;
     void ReplanCurrent();  // after a desktop size or settings change, keeping the progress
     void ReloadConfig();
+    // overview: plans the overviews of the current image (after a load, re-plan or new device).
+    void OverviewRearm(bool newDevice = false);
+    OverviewHost OverviewHostNow();
     void SaveNow() { SaveState(PlayState{FileNameOf(cur_.source), distance_, traveled_}); }
     // Frame loop.
     void UpdateTiming();
@@ -275,6 +279,9 @@ private:
     void MeasureCadence(double now);
     bool userPaused_ = false, locked_ = false, displayOff_ = false, fullscreen_ = false, onBattery_ = false;
     double lastSave_ = 0, lastHealth_ = 0, lastTip_ = 0;
+    // overview: every few passes the pan eases to rest, zooms out, holds, zooms back in and
+    // carries on (overview.h). With overview = 0 it never owns a frame and draws nothing.
+    Overview overview_;
 };
 
 App* g_app = nullptr;
@@ -353,6 +360,36 @@ void App::ReplanCurrent() {
     if (traveled_ < cur_.span) holdUntil_ = 0;  // a hold already running at the end keeps its time
     needRedraw_ = true;
     UpdateTiming();
+    OverviewRearm();  // overview: cancels one in progress; the stop at this position is not replayed
+}
+
+// overview: Reset with the path and view size the current tour was planned with, and the
+// renderer's device (null while it is not ready: then off until EnsureWallpaper's re-arm).
+// While overview = 0, Reset does nothing (it does not even ask the device for its limit).
+void App::OverviewRearm(bool newDevice) {
+    if (!haveCur_ || !cur_.cache) return;
+    const PlanParams pp = PlanFor(*cur_.cache);
+    overview_.Reset(cfg_, cur_.cache->Path(), cur_.path, pp.viewW, pp.viewH,
+                    rendererReady_ ? renderer_.Device() : nullptr, newDevice);
+}
+
+OverviewHost App::OverviewHostNow() {
+    OverviewHost h;
+    h.traveled = traveled_;
+    h.span = cur_.span;
+    h.tourStart = tourStart_;
+    h.distance = distance_;
+    h.pathLength = cur_.path.Length();
+    h.step = step_;
+    h.frameN = frameN_;
+    h.period = period_;
+    h.visible = rendererReady_ && wall_ != nullptr;
+    h.paused = Paused();
+    h.fullscreen = fullscreen_;
+    h.occluded = occluded_;
+    h.fading = fading_;
+    h.renderer = &renderer_;
+    return h;
 }
 
 void App::ReloadConfig() {
@@ -371,6 +408,12 @@ void App::ReloadConfig() {
     cfg_.minSecondsPerImage = n.minSecondsPerImage;
     cfg_.disabledImages = n.disabledImages;
     cfg_.fadeSeconds = n.fadeSeconds;
+    // overview: settings (applied by the re-plan or transition below, via OverviewRearm).
+    cfg_.overview = n.overview;
+    cfg_.overviewEveryPasses = n.overviewEveryPasses;
+    cfg_.overviewZoom = n.overviewZoom;
+    cfg_.overviewZoomSeconds = n.overviewZoomSeconds;
+    cfg_.overviewHoldSeconds = n.overviewHoldSeconds;
     cfg_.pauseWhenLocked = n.pauseWhenLocked;
     cfg_.pauseWhenFullscreen = n.pauseWhenFullscreen;
     cfg_.pauseOnBattery = n.pauseOnBattery;
@@ -454,6 +497,9 @@ bool App::EnsureWallpaper() {
             return false;
         }
         needRedraw_ = true;
+        // overview: a new device (first start, device loss, Explorer restart): its texture
+        // limit, objects on the old device are released, GPU failures are forgotten.
+        if (haveCur_) OverviewRearm(true);
     }
     return true;
 }
@@ -723,6 +769,7 @@ void App::FinishFade() {
 }
 
 void App::StartTransition(int direction) {
+    overview_.Cancel();  // overview: back to 1:1 at once; the crossfade starts from the exact view
     FinishFade();
     const int n = (int)sources_.size();
     LoadedImage li;
@@ -771,6 +818,7 @@ void App::StartTransition(int direction) {
     needRedraw_ = true;
     nextFrameAt_ = 0;
     SaveNow();
+    OverviewRearm();  // overview: the new image's stops
 }
 
 void App::UpdateTiming() {
@@ -810,7 +858,8 @@ void App::UpdateTiming() {
 // Next frame: frameN_ refreshes after the previous one, on the vblank grid. We wake half
 // a refresh early so the frame is presented in time for that vblank.
 void App::ScheduleNextFrame(double now) {
-    const int n = fading_ ? 1 : frameN_;
+    // overview: every refresh while one plays (brake, zoom and launch run per refresh).
+    const int n = (fading_ || overview_.EveryRefresh()) ? 1 : frameN_;
     double target = nextFrameAt_ > 0 ? nextFrameAt_ + period_ * 0.5 + n * period_ : now + n * period_;
     if (target < now + period_ * 0.5) target = now + period_ * 0.5 + n * period_;  // fell behind: skip ahead
     double k = std::round((target - vblank_) / period_);
@@ -825,11 +874,23 @@ void App::Render(bool force) {
     if (occluded_ && !force && now - lastDraw_ < 0.5) return;
     int x, y;
     cur_.path.AtPixel(distance_, &x, &y);
-    if (!fading_ && !needRedraw_ && !force && !occluded_ && x == drawnX_ && y == drawnY_) return;
+    // overview: while zoomed, a frame is due only when the overview asks for one.
+    const bool unchanged = overview_.Zoomed() || (x == drawnX_ && y == drawnY_);
+    if (!fading_ && !needRedraw_ && !force && !occluded_ && unchanged && !overview_.WantsFrame()) return;
     DrawView a{cur_.cache.get(), cur_.id, x, y};
-    HRESULT hr;
+    HRESULT hr = E_FAIL;
     bool complete = true;
-    if (fading_) {
+    // overview: the zoomed frame instead of the 1:1 view. A failed Draw has already left the
+    // zoom (Zoomed() is false), and the normal draw below shows the exact view.
+    bool zoomedDrawn = false;
+    if (overview_.Zoomed() && !fading_) {
+        hr = overview_.Draw(renderer_);
+        zoomedDrawn = SUCCEEDED(hr);
+        if (!zoomedDrawn && overview_.Zoomed()) overview_.Cancel();
+    }
+    if (zoomedDrawn) {
+        // overview: presented by Draw.
+    } else if (fading_) {
         float t = (float)((now - fadeStart_) / fadeDur_);
         t = t < 0 ? 0 : (t > 1 ? 1 : t);
         t = t * t * (3 - 2 * t);  // smoothstep
@@ -838,7 +899,7 @@ void App::Render(bool force) {
         hr = renderer_.Draw(a, nullptr, 0, &complete);
     }
     lastDraw_ = now;
-    if (hr == S_OK && !fading_) MeasureCadence(now);
+    if (hr == S_OK && !fading_ && !overview_.Active()) MeasureCadence(now);  // overview: not its frames
     else lastPresentAt_ = 0;
     bool occ = hr == DXGI_STATUS_OCCLUDED;
     if (occ != occluded_) {
@@ -846,8 +907,9 @@ void App::Render(bool force) {
         if (!occ) needRedraw_ = true;
     }
     if (SUCCEEDED(hr)) {
-        drawnX_ = x;
-        drawnY_ = y;
+        // overview: after a zoomed frame the next 1:1 frame (the landing) is drawn in full.
+        drawnX_ = zoomedDrawn ? INT_MIN : x;
+        drawnY_ = zoomedDrawn ? INT_MIN : y;
         needRedraw_ = !complete;  // unreadable tiles were drawn black: try again next frame
     }
     // Look ahead: upload tiles the view will need in the next few seconds.
@@ -905,6 +967,7 @@ void App::Tick() {
                 fadeDur_ = (std::min)(cfg_.fadeSeconds, 1.5);
                 needRedraw_ = true;
                 Log(L"Resuming %s at %.0f px", FileNameOf(cur_.source).c_str(), distance_);
+                OverviewRearm();  // overview: a stop at the saved position is not replayed
             }
         }
         if (!haveCur_) StartTransition(+1);
@@ -940,6 +1003,9 @@ void App::Tick() {
         }
         if (now - lastTiming_ > 10.0) UpdateTiming();  // also re-syncs the vblank phase
     }
+    // overview: every tick, animating or not: a fullscreen app or a long pause cancels and
+    // frees its memory; a cancelled zoom is redrawn at 1:1.
+    if (overview_.Poll(now, Paused(), fullscreen_)) needRedraw_ = true;
 
     const bool animating = haveCur_ && (fading_ || !Paused());
     if (animating && now >= nextFrameAt_ - 0.0005) {
@@ -951,8 +1017,13 @@ void App::Tick() {
             }
         } else {
             const double span = cur_.span;
-            if (traveled_ < span) {
-                const double t1 = (std::min)(span, traveled_ + step_);
+            // overview: owns the movement while it brakes, stands still and launches (whole
+            // pixels per refresh); otherwise (always with overview = 0) the pan moves step_.
+            const OverviewStep ov = overview_.Tick(OverviewHostNow(), now);
+            if (ov.owns && ov.advance == 0) {
+                // overview: standing still this refresh (or a brake/launch refresh with no whole pixel)
+            } else if (traveled_ < span) {
+                const double t1 = (std::min)(span, traveled_ + (ov.owns ? ov.advance : step_));
                 const double s1 = PosAt(t1);
                 // A separate area of the same image, or the wrap from the path's end back to its
                 // start (random start): crossfade there instead of panning over the gap.
@@ -1029,6 +1100,7 @@ void App::WriteStatusFile() {
     put(L"view_h", std::to_wstring(renderer_.Height()));
     put(L"paused", Paused() ? L"1" : L"0");
     put(L"fading", fading_ ? L"1" : L"0");
+    put(L"overview", overview_.StatusName());  // overview: "off", "idle" or the phase playing
     put(L"occluded", occluded_ ? L"1" : L"0");
     put(L"fullscreen", fullscreen_ ? L"1" : L"0");
     put(L"distance", std::to_wstring((long long)distance_));
@@ -1224,6 +1296,7 @@ int App::Run() {
 
     Log(L"Exiting");
     if (haveCur_) SaveNow();
+    overview_.Shutdown();  // overview: its thread, memory and GPU objects, before the renderer goes
     cancelIngest_ = true;
     CancelActiveDownload();
     SetEvent(ingestWake_);
@@ -1319,6 +1392,8 @@ int CheckPaths(int argc, wchar_t** argv) {
                "pixels: longest black run %d px, solid black 32x32 blocks %d\n",
                WideToUtf8(FileNameOf(src)).c_str(), path.Passes(), path.Coverage() * 100,
                path.Clean() ? "clean" : "NOT CLEAN", path.Length(), checked, bad, longestRun, solidBlocks);
+        printf("%-34s row changes: %d, starting sideways: %d, row ends shortened: %lld px\n", "", path.Turns(),
+               path.SidewaysStarts(), path.TrimmedPixels());
         if (bad || solidBlocks || !path.Clean()) failures++;
     }
     printf(failures ? "FAIL\n" : "PASS\n");
@@ -1399,7 +1474,8 @@ void PrintHelp() {
         "  --status                                print what the running wallpaper is showing\n"
         "  --settings                              open the settings window\n"
         "  --verify-screen [W H]                   check that the screen shows exact image pixels\n"
-        "  --check-paths [W H]                     check that no planned position shows black margin\n\n"
+        "  --check-paths [W H]                     check that no planned position shows black margin\n"
+        "  --check-overviews [W H]                 check every planned overview's wide view against the margin\n\n"
         "Settings: %s\n",
         WideToUtf8(ConfigPath()).c_str());
 }
@@ -1511,6 +1587,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             }
         } else if (a == L"--check-paths") {
             rc = CheckPaths(argc, argv);
+        } else if (a == L"--check-overviews") {
+            Config c = LoadConfig();
+            rc = CheckOverviews(argc, argv, ListSources(c.imagesDir, c.cacheDir));
         } else {
             PrintHelp();
             rc = (a == L"--help" || a == L"-h" || a == L"/?") ? 0 : 1;
