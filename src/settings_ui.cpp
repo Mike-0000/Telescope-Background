@@ -93,8 +93,10 @@ enum Id : int {
     ID_OV_ENABLE = 1100,
     ID_OV_EVERY_ED,
     ID_OV_EVERY_UD,
-    ID_OV_ZOOM_CB,
+    ID_OV_ZOOM_ED,
+    ID_OV_ZOOM_UD,
     ID_OV_ZOOM_NOTE,
+    ID_OV_ZOOM_HINT,
     ID_OV_ZOOMSEC_ED,
     ID_OV_ZOOMSEC_UD,
     ID_OV_HOLD_ED,
@@ -117,6 +119,8 @@ const wchar_t* kPageIcons[kPageCount] = {L"", L"", L"", L""};
 // Time an overview spends braking, settling, landing and launching around its two zooms and
 // its hold, in seconds (the phase lengths in overview.h: 1.5 + 0.8 + 0.6 + 1.5).
 constexpr double kOverviewRampSeconds = 4.4;
+// The overview zoom, as LoadConfig clamps overview_zoom.
+constexpr double kMinOverviewZoom = 1.5, kMaxOverviewZoom = 16;
 
 enum class Font { Body, Semibold, Caption, Section, Title, Icon, SideTitle };
 
@@ -141,6 +145,39 @@ std::wstring Duration(double s) {
 std::wstring ShortDuration(double s) {
     if (s < 90) return Fmt(L"%lld seconds", (long long)std::llround(s));
     return Duration(s);
+}
+
+// A value with at most one decimal place and no trailing ".0": 4, 5.5, 12.
+std::wstring OneDecimal(double v) {
+    const long t = std::lround(v * 10);
+    return t % 10 ? Fmt(L"%ld.%ld", t / 10, t % 10) : Fmt(L"%ld", t / 10);
+}
+
+// A number typed by hand: digits with an optional decimal point, read the same way whatever
+// the locale. '.' and ',' both count as the point (the number pad's decimal key types either).
+// Anything after the number is ignored. False if the text does not start with a number.
+bool ParseDecimal(const wchar_t* s, double* out) {
+    while (*s == L' ') s++;
+    double whole = 0, frac = 0, scale = 1;
+    bool digits = false, point = false;
+    for (; *s; s++) {
+        if (*s >= L'0' && *s <= L'9') {
+            digits = true;
+            if (point) {
+                frac = frac * 10 + (*s - L'0');
+                scale *= 10;
+            } else {
+                whole = whole * 10 + (*s - L'0');
+            }
+        } else if ((*s == L'.' || *s == L',') && !point) {
+            point = true;
+        } else {
+            break;
+        }
+    }
+    if (!digits) return false;
+    *out = whole + frac / scale;
+    return true;
 }
 
 std::wstring Ordinal(int n) {
@@ -320,6 +357,7 @@ private:
     HWND AddLabel(int page, const wchar_t* text, int x, int y, int w, int h, Font f = Font::Body, int id = 0);
     HWND AddCaption(int page, const wchar_t* text, int x, int y, int w, int h, int id = 0);
     HWND AddNumber(int page, int x, int y, int w, int edId, int udId, int lo, int hi);
+    HWND AddDecimal(int page, int x, int y, int w, int edId, int udId);
     void Build();
     void MakeFonts();
     void Layout();
@@ -332,6 +370,8 @@ private:
     Config FromUi() const;
     double SpeedFromUi() const;
     void SetSpeed(double v, bool updateEdit, bool updateSlider);
+    double ZoomFromUi() const;
+    void StepZoom(int dir);
     void UpdateEnables();
     void UpdateCadence();
     void Changed();  // something was edited: refresh dirty state and schedule estimates
@@ -407,6 +447,20 @@ HWND SettingsWindow::AddNumber(int page, int x, int y, int w, int edId, int udId
                   UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS | UDS_HOTTRACK, 0, 0, 0, 0, udId);
     SendMessageW(ud, UDM_SETBUDDY, (WPARAM)ed, 0);
     SendMessageW(ud, UDM_SETRANGE32, lo, hi);
+    spins_.push_back({udId, edId});
+    return ed;
+}
+
+// A number field that takes decimals. It looks like AddNumber's, but its up-down only reports
+// the arrows (UDN_DELTAPOS): the window steps and formats the value itself (StepZoom).
+HWND SettingsWindow::AddDecimal(int page, int x, int y, int w, int edId, int udId) {
+    HWND ed = Add(page, WC_EDITW, L"", WS_TABSTOP | ES_RIGHT | ES_AUTOHSCROLL, x, y, w, 28, edId, Font::Body,
+                  WS_EX_CLIENTEDGE);
+    SendMessageW(ed, EM_SETLIMITTEXT, 6, 0);
+    HWND ud = Add(page, UPDOWN_CLASSW, L"", UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_HOTTRACK, 0, 0, 0, 0, udId);
+    SendMessageW(ud, UDM_SETBUDDY, (WPARAM)ed, 0);
+    SendMessageW(ud, UDM_SETRANGE32, 0, 2);  // lower < upper: the up arrow is a positive delta
+    SendMessageW(ud, UDM_SETPOS32, 0, 1);
     spins_.push_back({udId, edId});
     return ed;
 }
@@ -499,15 +553,14 @@ void SettingsWindow::Build() {
     y += 48;
     AddLabel(kPageOverview, L"The wide view", X, y, W, 22, Font::Section);
     y += 26;
-    AddCaption(kPageOverview, L"Where an image has no room for the full zoom, the view pulls back less.", X, y, W, 20);
+    AddCaption(kPageOverview,
+               L"Where an image has no room for the full zoom, the view pulls back as far as it allows.", X, y, W,
+               20);
     y += 32;
     AddLabel(kPageOverview, L"Zoom out to", X, y + 4, 250, 22);
-    HWND zc = Add(kPageOverview, WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, F, y, 76, 200,
-                  ID_OV_ZOOM_CB);
-    SendMessageW(zc, CB_ADDSTRING, 0, (LPARAM)L"2×");
-    SendMessageW(zc, CB_ADDSTRING, 0, (LPARAM)L"4×");
-    SendMessageW(zc, CB_ADDSTRING, 0, (LPARAM)L"8×");
-    AddCaption(kPageOverview, L"", U, y + 5, W - 342, 22, ID_OV_ZOOM_NOTE);
+    AddDecimal(kPageOverview, F, y, 76, ID_OV_ZOOM_ED, ID_OV_ZOOM_UD);
+    AddLabel(kPageOverview, L"×", U, y + 4, 16, 22);
+    AddCaption(kPageOverview, L"", U + 18, y + 5, W - 360, 22, ID_OV_ZOOM_NOTE);
     y += 36;
     AddLabel(kPageOverview, L"Each zoom, out and back, takes", X, y + 4, 250, 22);
     AddNumber(kPageOverview, F, y, 76, ID_OV_ZOOMSEC_ED, ID_OV_ZOOMSEC_UD, 1, 60);
@@ -516,7 +569,9 @@ void SettingsWindow::Build() {
     AddLabel(kPageOverview, L"Hold the wide view for", X, y + 4, 250, 22);
     AddNumber(kPageOverview, F, y, 76, ID_OV_HOLD_ED, ID_OV_HOLD_UD, 0, 600);
     AddLabel(kPageOverview, L"seconds", U, y + 4, 100, 22);
-    y += 56;
+    y += 40;
+    AddCaption(kPageOverview, L"", X, y, W, 20, ID_OV_ZOOM_HINT);  // a line for zooms above 8 (UpdateEnables)
+    y += 32;
     // Timing panel (painted in Paint(), like the estimate panel on the Motion page).
     HWND o1 = AddLabel(kPageOverview, L"Estimated timing", X + 20, y + 12, W - 40, 22, Font::Semibold);
     HWND o2 = AddLabel(kPageOverview, L"Calculating...", X + 20, y + 36, W - 40, 40, Font::Body, ID_OV_SUMMARY);
@@ -781,6 +836,27 @@ void SettingsWindow::SetSpeed(double v, bool updateEdit, bool updateSlider) {
     updating_ = false;
 }
 
+// The zoom typed into its field, kept inside the range config.ini allows and rounded to one
+// decimal place; the saved zoom while the field is empty or does not hold a number.
+double SettingsWindow::ZoomFromUi() const {
+    wchar_t b[32];
+    GetWindowTextW(Ctl(ID_OV_ZOOM_ED), b, 32);
+    double v = 0;
+    if (!ParseDecimal(b, &v)) return saved_.overviewZoom;
+    v = std::round((std::min)(kMaxOverviewZoom, (std::max)(kMinOverviewZoom, v)) * 10) / 10;
+    // Still showing the saved zoom (as SetUi rounded it): keep the exact saved value, as FromUi
+    // does for the other fields.
+    return std::lround(v * 10) == std::lround(saved_.overviewZoom * 10) ? saved_.overviewZoom : v;
+}
+
+// The zoom field's arrows, and the up and down keys in it: to the next half in that direction.
+void SettingsWindow::StepZoom(int dir) {
+    const double v = ZoomFromUi() * 2;
+    const double next = (dir > 0 ? std::floor(v + 1e-6) + 1 : std::ceil(v - 1e-6) - 1) / 2;
+    SetWindowTextW(Ctl(ID_OV_ZOOM_ED),
+                   OneDecimal((std::min)(kMaxOverviewZoom, (std::max)(kMinOverviewZoom, next))).c_str());
+}
+
 void SettingsWindow::SetUi(const Config& c) {
     updating_ = true;
     SetSpeed(c.speed, true, true);
@@ -798,7 +874,8 @@ void SettingsWindow::SetUi(const Config& c) {
     CheckDlgButton(hwnd_, ID_SKIP_EMPTY, c.skipEmpty ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, ID_OV_ENABLE, c.overview ? BST_CHECKED : BST_UNCHECKED);
     SetDlgItemInt(hwnd_, ID_OV_EVERY_ED, (UINT)(std::max)(1, c.overviewEveryPasses), FALSE);
-    SendMessageW(Ctl(ID_OV_ZOOM_CB), CB_SETCURSEL, (WPARAM)(c.overviewZoom >= 8 ? 2 : c.overviewZoom >= 4 ? 1 : 0), 0);
+    SetWindowTextW(Ctl(ID_OV_ZOOM_ED),
+                   OneDecimal((std::min)(kMaxOverviewZoom, (std::max)(kMinOverviewZoom, c.overviewZoom))).c_str());
     SetDlgItemInt(hwnd_, ID_OV_ZOOMSEC_ED, (UINT)std::lround(c.overviewZoomSeconds), FALSE);
     SetDlgItemInt(hwnd_, ID_OV_HOLD_ED, (UINT)std::lround(c.overviewHoldSeconds), FALSE);
     CheckDlgButton(hwnd_, ID_P_LOCK, c.pauseWhenLocked ? BST_CHECKED : BST_UNCHECKED);
@@ -847,8 +924,7 @@ Config SettingsWindow::FromUi() const {
     c.skipEmpty = IsDlgButtonChecked(hwnd_, ID_SKIP_EMPTY) == BST_CHECKED;
     c.overview = IsDlgButtonChecked(hwnd_, ID_OV_ENABLE) == BST_CHECKED;
     c.overviewEveryPasses = (int)num(ID_OV_EVERY_ED, 1, 64, saved_.overviewEveryPasses);
-    const int zoom = (int)SendMessageW(Ctl(ID_OV_ZOOM_CB), CB_GETCURSEL, 0, 0);
-    c.overviewZoom = zoom == 0 ? 2 : zoom == 1 ? 4 : zoom == 2 ? 8 : saved_.overviewZoom;
+    c.overviewZoom = ZoomFromUi();
     c.overviewZoomSeconds = num(ID_OV_ZOOMSEC_ED, 1, 60, saved_.overviewZoomSeconds);
     c.overviewHoldSeconds = num(ID_OV_HOLD_ED, 0, 600, saved_.overviewHoldSeconds);
     c.pauseWhenLocked = IsDlgButtonChecked(hwnd_, ID_P_LOCK) == BST_CHECKED;
@@ -885,7 +961,7 @@ bool SettingsWindow::SamePlayback(const Config& a, const Config& b) {
            a.fadeSeconds == b.fadeSeconds && a.pauseWhenLocked == b.pauseWhenLocked &&
            a.pauseWhenFullscreen == b.pauseWhenFullscreen && a.pauseOnBattery == b.pauseOnBattery &&
            a.overview == b.overview && a.overviewEveryPasses == b.overviewEveryPasses &&
-           a.overviewZoom == b.overviewZoom && a.overviewZoomSeconds == b.overviewZoomSeconds &&
+           std::fabs(a.overviewZoom - b.overviewZoom) < 1e-6 && a.overviewZoomSeconds == b.overviewZoomSeconds &&
            a.overviewHoldSeconds == b.overviewHoldSeconds;
 }
 
@@ -908,11 +984,18 @@ void SettingsWindow::UpdateEnables() {
     SetWindowTextW(Ctl(ID_OVERLAP_VAL),
                    Fmt(L"%d%%", (int)SendMessageW(Ctl(ID_OVERLAP_TB), TBM_GETPOS, 0, 0)).c_str());
     const bool overview = IsDlgButtonChecked(hwnd_, ID_OV_ENABLE) == BST_CHECKED;
-    for (int id : {ID_OV_EVERY_ED, ID_OV_EVERY_UD, ID_OV_ZOOM_CB, ID_OV_ZOOMSEC_ED, ID_OV_ZOOMSEC_UD, ID_OV_HOLD_ED,
-                   ID_OV_HOLD_UD})
+    for (int id : {ID_OV_EVERY_ED, ID_OV_EVERY_UD, ID_OV_ZOOM_ED, ID_OV_ZOOM_UD, ID_OV_ZOOMSEC_ED, ID_OV_ZOOMSEC_UD,
+                   ID_OV_HOLD_ED, ID_OV_HOLD_UD})
         EnableWindow(Ctl(id), overview);
-    const int zoom = 2 << (std::max)(0, (int)SendMessageW(Ctl(ID_OV_ZOOM_CB), CB_GETCURSEL, 0, 0));
-    SetWindowTextW(Ctl(ID_OV_ZOOM_NOTE), Fmt(L"an area %d screens wide and %d tall", zoom, zoom).c_str());
+    const double zoom = ZoomFromUi();
+    SetWindowTextW(Ctl(ID_OV_ZOOM_NOTE),
+                   Fmt(L"an area %s screens wide and tall", OneDecimal(zoom).c_str()).c_str());
+    // The wide view is read from the image before each overview, and its area grows with the
+    // square of the zoom.
+    SetWindowTextW(Ctl(ID_OV_ZOOM_HINT),
+                   overview && std::lround(zoom * 10) > 80
+                       ? L"Above 8×, a much larger part of the image is read before each overview."
+                       : L"");
 }
 
 void SettingsWindow::UpdateCadence() {
@@ -1079,8 +1162,10 @@ void SettingsWindow::UpdateOverviewSummary(const Config& c) {
             const RowResult& o = results_[i];
             if (!o.ok || !ListView_GetCheckState(lv, (int)i)) continue;
             known++;
-            // No overview on an image under two views wide or tall (BuildOverviewSchedule).
-            if (!(o.passSeconds > 0) || o.w < 2 * viewW_ || o.h < 2 * viewH_) continue;
+            // No overview on an image that cannot fit even the smallest zoom.
+            if (!(o.passSeconds > 0) || o.w < (int)std::ceil(kMinOverviewZoom * viewW_) ||
+                o.h < (int)std::ceil(kMinOverviewZoom * viewH_))
+                continue;
             // An image with fewer passes has one overview, on its last pass.
             const double every = (std::min)(c.overviewEveryPasses, o.passes) * o.passSeconds + each;
             lo = fits ? (std::min)(lo, every) : every;
@@ -1253,6 +1338,13 @@ LRESULT SettingsWindow::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 SetSpeed(SpeedFromUi(), true, true);
             }
             return 0;
+        case ID_OV_ZOOM_ED:
+            if (code == EN_KILLFOCUS) {  // show the zoom as it is used: in range, one decimal place
+                updating_ = true;
+                SetWindowTextW(Ctl(ID_OV_ZOOM_ED), OneDecimal(ZoomFromUi()).c_str());
+                updating_ = false;
+            }
+            break;
         case ID_IMG_BR:
         case ID_CACHE_BR: {
             const int ed = id == ID_IMG_BR ? ID_IMG_ED : ID_CACHE_ED;
@@ -1272,6 +1364,9 @@ LRESULT SettingsWindow::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (nm->idFrom == ID_LIST && nm->code == LVN_ITEMCHANGED) {
             auto* lv = (NMLISTVIEW*)l;
             if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_STATEIMAGEMASK)) Changed();
+        } else if (nm->idFrom == ID_OV_ZOOM_UD && nm->code == UDN_DELTAPOS) {
+            StepZoom(((NMUPDOWN*)l)->iDelta);
+            return 1;  // the arrows step the field; the up-down's own position stays where it is
         } else if (nm->idFrom == ID_LINKS && (nm->code == NM_CLICK || nm->code == NM_RETURN)) {
             auto* link = (NMLINK*)l;
             std::wstring which = link->item.szID;

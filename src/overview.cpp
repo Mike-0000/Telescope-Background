@@ -42,7 +42,8 @@ double TourDistance(double dist, double tourStart, double L) {
 }
 
 bool SameStop(const OvStop& a, const OvStop& b) {
-    return a.dist == b.dist && a.x0 == b.x0 && a.y0 == b.y0 && a.zoom == b.zoom && a.x1 == b.x1 && a.y1 == b.y1;
+    return a.dist == b.dist && a.x0 == b.x0 && a.y0 == b.y0 && a.zoom == b.zoom && a.x1 == b.x1 && a.y1 == b.y1 &&
+           a.hx == b.hx && a.hy == b.hy;
 }
 
 }  // namespace
@@ -260,6 +261,11 @@ OverviewStep Overview::TickIdle(const OverviewHost& host) {
     const int rMax = rB + step - 1;         // the brake actually covers rB .. rB + step - 1 px
     const double T = host.traveled;
 
+    // The stop being staged keeps its place while its stage job is queued, running or ready.
+    const OvStageState cur = stop_ >= 0 ? worker_.StageState(gen_, stop_) : OvStageState::Idle;
+    const int keep =
+        cur == OvStageState::Queued || cur == OvStageState::Running || cur == OvStageState::Ready ? stop_ : -1;
+
     // The next stop whose brake start lies ahead (in tour order, so a wrap is handled).
     int next = -1;
     double tNext = 0;
@@ -271,6 +277,12 @@ OverviewStep Overview::TickIdle(const OverviewHost& host) {
         // Brake and launch stay on the stop's pass (a cut can sit exactly at passEnd), for any
         // brake length the decision below can pick: otherwise it would be staged in vain.
         if (s.dist - rMax < s.passStart || s.dist + rL >= s.passEnd) continue;
+        // Too near to stage in time (closely spaced stops, a slow disk, large zooms): rather than
+        // start a read that would be thrown away at the brake (and again at every stop after),
+        // leave this one out and let the following stop stage from far enough ahead. Never a stop
+        // whose stage is under way or ready. The time only shrinks, so a skipped stop stays skipped.
+        if ((int)i != keep && t - rB - T < kOvStageMinLeadShare * OvStageLeadSeconds(s, viewW_, viewH_) * pxPerSec)
+            continue;
         if (next < 0 || t < tNext) {
             next = (int)i;
             tNext = t;
@@ -284,7 +296,7 @@ OverviewStep Overview::TickIdle(const OverviewHost& host) {
 
     const OvStop st = stops_[(size_t)next];
     const double tb = tNext - rB;  // where the brake must begin (>= T)
-    const double lead = st.zoom >= 8 ? kOvStageLeadSeconds8x : kOvStageLeadSeconds;
+    const double lead = OvStageLeadSeconds(st, viewW_, viewH_);
     if (tb - T <= lead * pxPerSec) {
         worker_.Stage(gen_, next);  // no-op while queued / running / ready / failed
         stop_ = next;
@@ -328,7 +340,7 @@ OverviewStep Overview::TickIdle(const OverviewHost& host) {
     launchN_ = nL;
     cruiseStep_ = step;
     cruiseN_ = frameN;
-    Log(L"Overview: stop %d of %zu, %dx, braking %d px to (%d, %d)", next + 1, stops_.size(), st.zoom, profileR_,
+    Log(L"Overview: stop %d of %zu, %.3gx, braking %d px to (%d, %d)", next + 1, stops_.size(), st.zoom, profileR_,
         st.x0, st.y0);
     const int adv = ProfileAdvance(false);
     if (profileI_ >= profileN_) {
@@ -479,6 +491,18 @@ const wchar_t* Overview::StatusName() const {
     return L"idle";
 }
 
+double OvStageReadBytes(const OvStop& stop, int viewW, int viewH) {
+    const int64_t W1 = OvR1Size(stop.zoom, viewW), H1 = OvR1Size(stop.zoom, viewH);
+    if (W1 <= 0 || H1 <= 0 || stop.x1 < 0 || stop.y1 < 0) return 0;
+    const int64_t T = TILE;
+    const int64_t nx = (stop.x1 + W1 - 1) / T - stop.x1 / T + 1, ny = (stop.y1 + H1 - 1) / T - stop.y1 / T + 1;
+    return (double)nx * (double)ny * (double)TILE_BYTES;
+}
+
+double OvStageLeadSeconds(const OvStop& stop, int viewW, int viewH) {
+    return kOvStageLeadSeconds + OvStageReadBytes(stop, viewW, viewH) / kOvStageReadRate;
+}
+
 OvPath OvPathFrom(const PanPath& path) {
     OvPath out;
     out.points.resize(path.Points());
@@ -506,7 +530,7 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
         return 1;
     }
     const double hz = DisplayRefreshHz();
-    printf("View %dx%d at %.2f Hz; overview=%d, every %d passes, zoom %dx, zoom %.1f s, hold %.1f s%s\n", vw, vh, hz,
+    printf("View %dx%d at %.2f Hz; overview=%d, every %d passes, zoom %gx, zoom %.1f s, hold %.1f s%s\n", vw, vh, hz,
            cfg.overview ? 1 : 0, cfg.overviewEveryPasses, cfg.overviewZoom, cfg.overviewZoomSeconds,
            cfg.overviewHoldSeconds, cfg.overview ? "" : " (off in config.ini: checking the plan anyway)");
     int failures = 0;
@@ -556,18 +580,24 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
         const int W = (int)c.Width(), H = (int)c.Height(), B = (int)MAP_BLOCK;
         const int mw = (int)c.MapW(), mh = (int)c.MapH();
         const bool useMap = cfg.skipEmpty && !c.Map().empty() && mw > 0 && mh > 0;
-        int bad = 0, byZoom[9] = {}, playable = 0, prevBlock = -1;
-        double prevDist = -1;
+        int bad = 0, atSetting = 0, playable = 0, prevBlock = -1;
+        double prevDist = -1, zMin = 0, zMax = 0, leadMax = 0;
         size_t maxBytes = 0;
         for (size_t i = 0; i < stops.size(); i++) {
             const OvStop& s = stops[i];
             std::string why;
-            const int Z = s.zoom;
-            if (Z != 2 && Z != 4 && Z != 8) why += " zoom";
+            const double Z = s.zoom;
+            if (!(Z >= kOvMinZoom && Z <= kOvMaxZoom)) why += " zoom";
             if (Z > cfg.overviewZoom) why += " zoom>setting";
-            const long long W1 = (long long)Z * vw, H1 = (long long)Z * vh;
+            const long long W1 = OvR1Size(Z, vw), H1 = OvR1Size(Z, vh);
+            if (W1 < Z * vw || H1 < Z * vh) why += " R1-smaller-than-zoom";
             if (s.x1 < 0 || s.y1 < 0 || s.x1 + W1 > W || s.y1 + H1 > H) why += " R1-outside-image";
-            if (s.x0 < s.x1 || s.y0 < s.y1 || s.x0 + vw > s.x1 + W1 || s.y0 + vh > s.y1 + H1) why += " R0-not-in-R1";
+            // R0 inside the zoomed-out view (x1 + hx, y1 + hy, Z*vw, Z*vh), which lies inside R1.
+            const double vx = s.x1 + s.hx, vy = s.y1 + s.hy;
+            if (!(s.hx >= 0 && s.hy >= 0 && s.hx + Z * vw <= W1 && s.hy + Z * vh <= H1)) why += " view-not-in-R1";
+            const double e = 1e-6;  // vx + Z*vw is a sum of doubles
+            if (s.x0 < vx - e || s.y0 < vy - e || s.x0 + vw > vx + Z * vw + e || s.y0 + vh > vy + Z * vh + e)
+                why += " R0-not-in-view";
             if (useMap && why.empty()) {
                 const int bx0 = s.x1 / B, by0 = s.y1 / B;
                 const int bx1 = (std::min)((int)((s.x1 + W1 - 1) / B), mw - 1);
@@ -595,21 +625,25 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
             maxBytes = (std::max)(maxBytes, bytes);
             prevDist = s.dist;
             prevBlock = s.block;
-            if (Z >= 0 && Z <= 8) byZoom[Z]++;
+            if (Z == (std::min)(cfg.overviewZoom, kOvMaxZoom)) atSetting++;
+            zMin = i == 0 ? Z : (std::min)(zMin, Z);
+            zMax = i == 0 ? Z : (std::max)(zMax, Z);
+            leadMax = (std::max)(leadMax, OvStageLeadSeconds(s, vw, vh));
             if (s.dist - (rB + cad.step - 1) >= s.passStart && s.dist + rL < s.passEnd) playable++;  // as TickIdle
             if (!why.empty()) {
                 bad++;
-                printf("  %s stop %zu (block %d, row %d, %dx) at %.0f px:%s\n", name.c_str(), i + 1, s.block, s.row, Z,
+                printf("  %s stop %zu (block %d, row %d, %.3gx) at %.0f px:%s\n", name.c_str(), i + 1, s.block, s.row, Z,
                        s.dist, why.c_str());
             }
         }
         const int passes = (int)path.Rows().size();
         const int every = (std::max)(1, (std::min)(cfg.overviewEveryPasses, passes));
         const int blocks = passes > 0 ? passes / every : 0;
-        printf("%-34s %d passes, %d blocks: %zu overviews (8x %d, 4x %d, 2x %d), %d blocks without; "
-               "brake/launch fit %d of %zu at %.1f px/s; largest stage %.0f MB; %d failed checks\n",
-               name.c_str(), passes, blocks, stops.size(), byZoom[8], byZoom[4], byZoom[2],
-               blocks - (int)stops.size(), playable, stops.size(), cad.speed, maxBytes / 1048576.0, bad);
+        printf("%-34s %d passes, %d blocks: %zu overviews (%d at the setting, %d smaller; %.3g-%.3gx), %d blocks "
+               "without; brake/launch fit %d of %zu at %.1f px/s; largest stage %.0f MB, lead up to %.0f s; "
+               "%d failed checks\n",
+               name.c_str(), passes, blocks, stops.size(), atSetting, (int)stops.size() - atSetting, zMin, zMax,
+               blocks - (int)stops.size(), playable, stops.size(), cad.speed, maxBytes / 1048576.0, leadMax, bad);
         if (bad) failures++;
     }
     printf(failures ? "FAIL\n" : "PASS\n");

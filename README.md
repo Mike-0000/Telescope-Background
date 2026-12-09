@@ -63,7 +63,7 @@ GitHub Actions (`.github/workflows/build.yml`) builds every push and runs the de
 publish a release, bump `src/version.h` and push a matching tag:
 
 ```powershell
-git tag v1.2.0; git push origin v1.2.0
+git tag v1.3.0; git push origin v1.3.0
 ```
 
 The workflow attaches `TelescopeBackground-Setup.exe` and its SHA-256 to the release, and the
@@ -101,7 +101,7 @@ four pages:
   cadence it gives on your display) and how much of each image to tour: every part, a fixed
   number of passes, or a time limit per image, met with fewer passes, by panning faster, or by
   moving on when the time is up. A panel shows how long one loop of all images takes.
-- **Overview**: whether to zoom out every few passes, how often, how far (2x, 4x or 8x), how
+- **Overview**: whether to zoom out every few passes, how often, how far (1.5x to 16x), how
   long each zoom and the hold take, and how long one overview lasts.
 - **Images**: every image with its size, passes, share shown, speed and tour time for your
   screen, recalculated as you change settings. Untick images to leave them out. Order (by name or
@@ -133,7 +133,7 @@ applies when the wallpaper restarts.
 | `fade_seconds` | 3 | crossfade between images |
 | `overview` | 1 | every few passes, ease to a stop, zoom out to show the passes just toured, hold, then zoom back in to the same pixel and carry on (`0`: always pan at 1:1, exactly as before) |
 | `overview_every_passes` | 4 | passes between overviews (1-64) |
-| `overview_zoom` | 4 | how far to zoom out: 2, 4 or 8 times (less where the image has no room) |
+| `overview_zoom` | 4 | how far to zoom out, 1.5 to 16 times; decimals are fine (`5.5` or `5,5`). Where that much does not fit (the image has no room there, or the wide view would pass the 512 MB staging limit, as at 16x on a single 4K screen, which falls back to about 13.6x, or on three 1440p screens), the overview zooms out as far as fits, down to 1.5x. Larger zooms read more of the image from disk before each overview: about 0.2 GB at 4x and 2.9 GB at 16x on a 2560x1440 screen, read in the background starting 20 s to about a minute ahead |
 | `overview_zoom_seconds` | 6 | seconds each zoom, out and back in, takes (1-60) |
 | `overview_hold_seconds` | 8 | seconds the zoomed-out view is held (0-600) |
 | `pause_when_locked` | 1 | hold the pan while locked or the display is off |
@@ -152,8 +152,9 @@ or pick a time limit per image: at 165 px/s with `tour=time` and 60 minutes, the
 
 The pan never resamples or blurs: every frame of it is an exact copy of image pixels shifted by
 one whole pixel. Only an overview shows a smaller view, built on demand on a background thread
-from the 1:1 tiles (2x2 box averages in linear light; nothing extra is cached). It never shows
-margin, and images under two screens wide or tall get none. Windows HDR, Night light or Auto Color Management change what the display shows
+from the 1:1 tiles (2x2 box averages in linear light, and for a zoom that is not a power of two
+an area-weighted average for the last step; nothing extra is cached). It never shows margin,
+and images under 1.5 screens wide or tall get none. Windows HDR, Night light or Auto Color Management change what the display shows
 after composition, so turn those off if you compare screenshots with the source.
 
 ### Black margins

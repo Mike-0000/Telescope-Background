@@ -15,11 +15,13 @@
 // not moved on.
 //
 // Stage job memory, peak (all freed when the job ends, whatever the outcome):
-//   outputs        OvLayoutBytes(layout), <= params.maxBytes (about 133 MB at 4x on 2560x1440)
-//   strip          Z*viewW x min(512, Z*viewH) x 3 bytes of R1's RGB pixels
-//                  (15.7 MB at 4x on a 2560-wide view, 31.5 MB at 8x; 100 MB at most, when
-//                  level 0 is as wide as a 16384 texture allows)
-//   rolling rows   2 linear rows per level, < 32 * Z*viewW bytes (0.66 MB at 8x on 2560)
+//   outputs        OvLayoutBytes(layout), <= params.maxBytes (about 133 MB at 4x on 2560x1440,
+//                  251 MB at 16x)
+//   strip          W0 x min(512, H0) x 3 bytes of R1's RGB pixels, W0 = OvR1Size(Z, viewW)
+//                  (15.7 MB at 4x on a 2560-wide view, 63 MB at 16x; 201 MB at most: 16x on
+//                  an 8190-wide view, the widest whose partial levels fit a 16384 texture)
+//   rolling rows   2 linear rows per level, < 32 * W0 bytes (1.3 MB at 16x on 2560)
+//   hold resample  (Z not a power of two) about 9 rows of viewW doubles (0.2 MB on 2560)
 //   tile buffer    TILE_BYTES (768 KB), kept until Shutdown
 // The schedule job holds only the path, the open CacheImage (its validity map) and the stops.
 #include "overview_stage.h"
@@ -27,6 +29,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <new>
 
@@ -34,61 +37,31 @@ namespace {
 
 enum class Outcome { Ready, Failed, Cancelled };
 
-// log2 of a zoom of 2, 4 or 8; -1 for anything else.
-int ZoomLog2(int zoom) {
-    for (int k = 1; k <= kOvMaxK; k++)
-        if (zoom == (1 << k)) return k;
-    return -1;
-}
-
 // True if the stored rect l lies inside a level of fullW x fullH texels.
 bool LevelInside(const OvLevel& l, int fullW, int fullH) {
     return l.a >= 0 && l.b >= 0 && l.w > 0 && l.h > 0 && l.a <= fullW - l.w && l.b <= fullH - l.h;
 }
 
 // Reads R1 = (stop.x1, stop.y1, W0, H0) from img one strip (one row of tiles) at a time and
-// builds every level of out->layout into out->pixels, which must already be sized. Level 0 is
-// copied straight from the RGB (a raw crop, exactly the 1:1 pixels); every level-0 row is also
-// decoded to linear light and pushed through the cascade, where level k row j waits in
-// rows[k][j & 1] for its partner and each pair becomes one row of level k + 1. Every level is
-// built over all of R1 (the cascade needs it); only the stored rect is encoded and kept.
-// cancelled() is polled before every tile read and every 16 rows.
+// feeds its rows, top to bottom, to an OvPyramidBuilder writing every level of out->layout into
+// out->pixels, which must already be sized (see OvPyramidBuilder for the cascade and the hold
+// level). cancelled() is polled before every tile read and every 16 rows.
 template <class CancelledFn>
 Outcome BuildPyramid(CacheImage& img, uint8_t* tileBuf, int W0, int H0, OvStaged* out, CancelledFn cancelled,
                      std::wstring* why) {
-    const OvLayout& L = out->layout;
-    const int K = L.K;
+    uint32_t* px[kOvMaxLevels] = {};
+    for (int k = 0; k <= out->layout.K && k < kOvMaxLevels; k++) px[k] = out->pixels[k].data();
+    OvPyramidBuilder pyr;
+    if (!pyr.Init(out->layout, px) || pyr.R1W() != W0 || pyr.R1H() != H0) {
+        *why = L"bad layout";
+        return Outcome::Failed;
+    }
     const int x1 = out->stop.x1, y1 = out->stop.y1;
     const int T = (int)TILE;
     const int tx0 = x1 / T, tx1 = (x1 + W0 - 1) / T;
     const int ty0 = y1 / T, ty1 = (y1 + H0 - 1) / T;
 
     std::vector<uint8_t> strip((size_t)W0 * (std::min)(T, H0) * 3);
-    std::vector<uint16_t> rows[kOvMaxLevels][2];
-    for (int k = 0; k <= K; k++)
-        for (auto& r : rows[k]) r.resize((size_t)(W0 >> k) * 4);
-
-    // Level-0 row r: rgb holds its W0 RGB pixels, rows[0][r & 1] the same pixels in linear light.
-    auto feedRow = [&](int r, const uint8_t* rgb) {
-        const OvLevel& l0 = L.level[0];
-        if (r >= l0.b && r < l0.b + l0.h) {
-            const uint8_t* s = rgb + (size_t)l0.a * 3;
-            uint32_t* d = out->pixels[0].data() + (size_t)(r - l0.b) * l0.w;
-            for (int i = 0; i < l0.w; i++, s += 3)
-                d[i] = 0xFF000000u | ((uint32_t)s[0] << 16) | ((uint32_t)s[1] << 8) | s[2];
-        }
-        int j = r;  // row index at level k
-        for (int k = 0; k < K; k++) {
-            if ((j & 1) == 0) return;  // an even row waits for its partner
-            j >>= 1;                   // the level k + 1 row the pair makes
-            uint16_t* dst = rows[k + 1][j & 1].data();
-            OvReduceRow(rows[k][0].data(), rows[k][1].data(), dst, W0 >> (k + 1));
-            const OvLevel& l = L.level[k + 1];
-            if (j >= l.b && j < l.b + l.h)
-                OvEncodeRow(dst + (size_t)l.a * 4, out->pixels[k + 1].data() + (size_t)(j - l.b) * l.w, l.w);
-        }
-    };
-
     for (int ty = ty0; ty <= ty1; ty++) {
         // Image rows [iy0, iy1) of R1 lie in this tile row.
         const int iy0 = (std::max)(y1, ty * T), iy1 = (std::min)(y1 + H0, (ty + 1) * T);
@@ -111,11 +84,12 @@ Outcome BuildPyramid(CacheImage& img, uint8_t* tileBuf, int W0, int H0, OvStaged
             // Also poll inside the strip: at background priority on a busy machine its decode and
             // cascade can take a while.
             if (((iy - iy0) & 15) == 15 && cancelled()) return Outcome::Cancelled;
-            const int r = iy - y1;
-            const uint8_t* rgb = &strip[(size_t)(iy - iy0) * W0 * 3];
-            OvDecodeRgbRow(rgb, rows[0][r & 1].data(), W0);
-            feedRow(r, rgb);
+            pyr.Row(&strip[(size_t)(iy - iy0) * W0 * 3]);
         }
+    }
+    if (!pyr.Done()) {
+        *why = L"pyramid incomplete";
+        return Outcome::Failed;
     }
     return Outcome::Ready;
 }
@@ -354,11 +328,13 @@ bool OverviewWorker::RunStage(uint64_t gen, int stopIndex) {
     Outcome outcome = Outcome::Failed;
     std::wstring why = L"bad stop";
     try {
-        const int K = ZoomLog2(stop.zoom);
+        const int K = haveStop ? OvZoomDepth(stop.zoom) : 0;
         const int viewW = params.viewW, viewH = params.viewH;
         const OvLayout layout = haveStop && K > 0 ? LayoutFor(stop, viewW, viewH) : OvLayout{};
         bool valid = haveStop && K > 0 && viewW > 0 && viewH > 0 && layout.K == K && image_ != nullptr;
-        const int W0 = valid ? stop.zoom * viewW : 0, H0 = valid ? stop.zoom * viewH : 0;
+        const int64_t W0l = valid ? OvR1Size(stop.zoom, viewW) : 0, H0l = valid ? OvR1Size(stop.zoom, viewH) : 0;
+        valid = valid && W0l > 0 && H0l > 0 && W0l <= INT_MAX && H0l <= INT_MAX;
+        const int W0 = valid ? (int)W0l : 0, H0 = valid ? (int)H0l : 0;
         if (valid)  // R1 inside the image
             valid = stop.x1 >= 0 && stop.y1 >= 0 && (int64_t)stop.x1 + W0 <= (int64_t)image_->Width() &&
                     (int64_t)stop.y1 + H0 <= (int64_t)image_->Height();
@@ -366,7 +342,8 @@ bool OverviewWorker::RunStage(uint64_t gen, int stopIndex) {
         int maxDim = 0;
         for (int k = 0; valid && k <= K; k++) {
             const OvLevel& l = layout.level[k];
-            valid = LevelInside(l, W0 >> k, H0 >> k);
+            // Levels below K bin R1 by 2^k; level K (the hold) is the view's size.
+            valid = k < K ? LevelInside(l, W0 >> k, H0 >> k) : l.a == 0 && l.b == 0 && l.w == viewW && l.h == viewH;
             bytes += (size_t)l.w * l.h * sizeof(uint32_t);
             maxDim = (std::max)(maxDim, (std::max)(l.w, l.h));
         }

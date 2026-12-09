@@ -125,7 +125,8 @@ float3 FineCubic(float2 t) {
 
 // Levels above 0 (and level 0 with Catmull-Rom off): mean of 4 bilinear taps at +-spread,
 // spread = 0.5 * (m - 1), so plain bilinear at m = 1 (equal to the previous octave's coarse
-// side at f = 1: no pop between octaves) widening toward a 2x2 box at m = 2.
+// side at f = 1: no pop between octaves) widening toward an m-wide box at the octave's end
+// (m = 2, or in the last octave of a zoom that is not a power of two, Z / 2^(K-1) in (1, 2]).
 float3 FineBox(float2 t) {
     float2 inv = fineSize.zw;
     float h = params.y;
@@ -299,7 +300,8 @@ HRESULT OverviewGfx::Upload(const OvStaged& staged, int level) {
     if (lv.w <= 0 || lv.h <= 0 || staged.pixels[level].size() != (size_t)lv.w * (size_t)lv.h) return E_INVALIDARG;
 
     // Levels of another stop (or another layout) are never mixed with these.
-    bool same = K_ == L.K && stagedGen_ == staged.generation && stagedStop_ == staged.stopIndex;
+    bool same = K_ == L.K && layout_.zoom == L.zoom && layout_.hx == L.hx && layout_.hy == L.hy &&
+                stagedGen_ == staged.generation && stagedStop_ == staged.stopIndex;
     for (int i = 0; same && i <= L.K; i++) {
         const OvLevel &a = layout_.level[i], &b = L.level[i];
         same = a.a == b.a && a.b == b.b && a.w == b.w && a.h == b.h;
@@ -418,21 +420,14 @@ HRESULT OverviewGfx::CopyHold(ID3D11DeviceContext* ctx, ID3D11Texture2D* back) {
         ctx->CopyResource(back, level_[K_]);  // bit-exact: the staged sRGB codes
         return S_OK;
     }
-    // Not view-sized (should not happen): draw s = Z, where ox = x1, so level i's texel
-    // coordinate is c * 2^(K-i) - a_i.
-    OvFrame f;
-    f.K = K_;
-    f.s = (double)(1 << K_);
-    f.k = K_ - 1;
-    f.f = 1;
-    f.m = 2;
-    for (int i = 0; i <= K_; i++) {
-        f.scale[i] = (double)(1 << (K_ - i));
-        f.offX[i] = -(double)layout_.level[i].a;
-        f.offY[i] = -(double)layout_.level[i].b;
-    }
-    f.atRest = false;
-    f.hold = true;
+    // Not view-sized (should not happen): draw s = Z, where the view is exactly V (ox = x1 + hx)
+    // and x0 does not matter.
+    OvStop st;
+    st.zoom = layout_.zoom;
+    st.hx = layout_.hx;
+    st.hy = layout_.hy;
+    const OvFrame f = FrameAt(st, layout_, viewW_, viewH_, layout_.zoom);
+    if (f.K != K_ || !f.hold) return E_INVALIDARG;
     return Render(ctx, back, f);
 }
 

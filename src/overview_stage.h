@@ -24,7 +24,7 @@
 struct OvScheduleParams {
     int viewW = 0, viewH = 0;       // view (virtual desktop) size, physical pixels
     int everyPasses = 4;            // Config::overviewEveryPasses
-    int maxZoom = 4;                // Config::overviewZoom
+    double maxZoom = 4;             // Config::overviewZoom (kOvMinZoom..kOvMaxZoom)
     size_t maxBytes = kOvStageBudget;
     int maxTextureDim = kOvMaxTextureDim;  // the device's limit (OverviewGfx::MaxTextureDim)
     bool skipEmpty = true;          // Config::skipEmpty

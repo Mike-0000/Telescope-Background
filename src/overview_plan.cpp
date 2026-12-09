@@ -7,20 +7,7 @@
 
 namespace {
 
-int64_t FloorDiv(int64_t a, int64_t b) {  // b > 0
-    int64_t q = a / b;
-    if (a % b != 0 && a < 0) q--;
-    return q;
-}
-
 int ClampInt(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-
-// K = log2 of the largest power of two <= zoom, at most kOvMaxK (0 when zoom < 2).
-int ZoomLog2(int zoom) {
-    int K = 0;
-    while (K < kOvMaxK && (2 << K) <= zoom) K++;
-    return K;
-}
 
 // Segment lookup identical to PanPath::Segment: index i with dist[i] <= s < dist[i+1]; at a
 // jump (equal distances) the later point wins.
@@ -65,15 +52,27 @@ int SpanIndex(const std::vector<Span>& spans, int v) {
     return (int)(it - spans.begin());
 }
 
-// One axis of a partial level k < K: the view at scale S = 2^(k+1) spans R1-relative pixels
-// [d * (Z - S) / (Z - 1), ... + S * view), i.e. level-k texels [L, L + 2 * view) with
-// L = d * (Z - S) / ((Z - 1) * 2^k). Stored: floor(L) - pad, 2 * view + 2 * pad texels, clipped
-// to the level's extent (Z / 2^k) * view.
-void PartialAxis(int d, int view, int Z, int k, int* a, int* n) {
-    const int S = 2 << k;
-    d = ClampInt(d, 0, (Z - 1) * view);
-    const int64_t aL = FloorDiv((int64_t)d * (Z - S), (int64_t)(Z - 1) << k) - kOvLevelPad;
-    const int64_t extent = (int64_t)(Z >> k) * view;
+// One axis of level k < K of zoom Z, with d = x0 - x1 (R0's offset in R1), h = hx (the
+// zoomed-out view's) and the level's extent (OvR1Size >> k texels). Level K - 1 is stored
+// whole: it is seen up to scale Z, where the view is V, and the hold still is built from all
+// of it. A level k < K - 1 is seen up to scale S = 2^(k+1), where the view spans R1-relative
+// pixels [d - (S - 1) * (d - h) / (Z - 1), ... + S * view), i.e. level-k texels
+// [L, L + 2 * view) with L = (d * (Z - S) + h * (S - 1)) / ((Z - 1) * 2^k). Stored:
+// floor(L) - pad, 2 * view + 2 * pad texels, clipped to the extent. L is floored with 1e-6 to
+// spare: where R0 touches V's far edge, L is exactly d - view, which the fractional h can leave
+// a rounding error below (the near side has a texel of slack). For Z = 2^K, h = 0 and the
+// double quotient floors as the integer one did: its denominator is at most 15 * 8, so a
+// non-integer quotient is at least 1/120 from an integer.)
+void LevelAxis(int d, double h, int view, double Z, int K, int k, int64_t extent, int* a, int* n) {
+    if (k >= K - 1) {
+        *a = 0;
+        *n = (int)extent;
+        return;
+    }
+    const double S = (double)(2 << k);
+    const int64_t dMax = (std::max)((extent << k) - view, (int64_t)0);
+    const double dd = (double)(std::min)((std::max)((int64_t)d, (int64_t)0), dMax);
+    const int64_t aL = (int64_t)std::floor((dd * (Z - S) + h * (S - 1)) / ((Z - 1) * (double)(1 << k)) + 1e-6) - kOvLevelPad;
     const int64_t lo = (std::max)(aL, (int64_t)0);
     const int64_t hi = (std::min)(aL + 2 * (int64_t)view + 2 * kOvLevelPad, extent);
     *a = (int)lo;
@@ -181,6 +180,58 @@ bool OvValidity::RectValid(int x, int y, int w, int h) const {
 }
 
 // ---------------------------------------------------------------------------------------
+// Zoom geometry.
+
+int OvZoomDepth(double zoom) {
+    if (!(zoom >= kOvMinZoom && zoom <= kOvMaxZoom)) return 0;  // also NaN
+    int K = 1;
+    while (K < kOvMaxK && (double)(1 << K) < zoom) K++;
+    return K;
+}
+
+double OvLevelScale(double zoom, int i) {
+    const int K = OvZoomDepth(zoom);
+    if (K < 1 || i <= 0) return 1;
+    return i >= K ? zoom : (double)(1 << i);
+}
+
+int64_t OvR1Size(double zoom, int view) {
+    const int K = OvZoomDepth(zoom);
+    if (K < 1 || view <= 0) return 0;
+    const int64_t q = (int64_t)1 << (K - 1);
+    return (int64_t)std::ceil(zoom * view / (double)q) * q;  // / q is exact: q is a power of two
+}
+
+double OvZoomForImage(double zoom, int viewW, int viewH, int imageW, int imageH) {
+    if (viewW <= 0 || viewH <= 0 || !(zoom >= kOvMinZoom)) return 0;
+    double z = (std::min)((std::min)(zoom, kOvMaxZoom), (std::min)((double)imageW / viewW, (double)imageH / viewH));
+    for (int i = 0; i < 64 && z >= kOvMinZoom; i++) {
+        const int64_t W1 = OvR1Size(z, viewW), H1 = OvR1Size(z, viewH);
+        if (W1 <= imageW && H1 <= imageH) return z;
+        // Too big only through the rounding: the zoom whose rounded size is the largest fitting
+        // multiple of q (a hair less, against rounding in zoom * view).
+        const int64_t q = (int64_t)1 << (OvZoomDepth(z) - 1);
+        double c = z;
+        if (W1 > imageW) c = (std::min)(c, (double)(imageW / q * q) / viewW);
+        if (H1 > imageH) c = (std::min)(c, (double)(imageH / q * q) / viewH);
+        z = (std::min)(c, z) * (1 - 1e-12);
+    }
+    return 0;
+}
+
+bool OvViewOffset(OvStop* stop, int viewW, int viewH) {
+    stop->hx = stop->hy = 0;
+    const int64_t W1 = OvR1Size(stop->zoom, viewW), H1 = OvR1Size(stop->zoom, viewH);
+    if (W1 <= 0 || H1 <= 0) return false;
+    const int64_t dx = (int64_t)stop->x0 - stop->x1, dy = (int64_t)stop->y0 - stop->y1;
+    if (dx < 0 || dy < 0 || dx + viewW > W1 || dy + viewH > H1) return false;
+    // (dx + w) - Z*w is exact (both within 2^(K-1) of each other); <= W1 - Z*w as R0 is in R1.
+    stop->hx = (std::max)(0.0, (double)(dx + viewW) - stop->zoom * viewW);
+    stop->hy = (std::max)(0.0, (double)(dy + viewH) - stop->zoom * viewH);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------
 // Schedule.
 
 double OvStopFraction(int g) {
@@ -189,7 +240,8 @@ double OvStopFraction(int g) {
     return kOvPhiBase + kOvPhiRange * t;
 }
 
-// The candidate origins are x1 in [x0 + w - Z*w, x0] ∩ [0, imageW - Z*w], y1 likewise. Along
+// The candidate origins are x1 in [x0 + w - W1, x0] ∩ [0, imageW - W1] (W1 = OvR1Size: R1
+// holds R0 and lies in the image), y1 likewise. Along
 // each axis the blocks a placement touches change only at block boundaries, so the ranges are
 // split into runs of constant block range (about 2 * range / block each) and validity is
 // constant on every run x run rectangle (one O(1) prefix-sum query). The closest origin of a
@@ -198,11 +250,12 @@ double OvStopFraction(int g) {
 // distance bound exceeds the best found: typically a handful of queries, worst case (nothing
 // fits) O(runsX * runsY), e.g. ~1120 x 630 at 8x on 2560x1440. Without a map the answer is the
 // clamped preferred origin, O(1).
-bool OvFitR1(const OvValidity& v, int x0, int y0, int viewW, int viewH, int zoom, int prefX, int prefY,
+bool OvFitR1(const OvValidity& v, int x0, int y0, int viewW, int viewH, double zoom, int prefX, int prefY,
              int* x1, int* y1) {
     *x1 = *y1 = 0;
-    if (viewW <= 0 || viewH <= 0 || zoom < 1) return false;
-    const int64_t W1 = (int64_t)zoom * viewW, H1 = (int64_t)zoom * viewH;
+    if (viewW <= 0 || viewH <= 0) return false;
+    const int64_t W1 = OvR1Size(zoom, viewW), H1 = OvR1Size(zoom, viewH);
+    if (W1 <= 0 || H1 <= 0 || W1 > INT_MAX || H1 > INT_MAX) return false;
     const int64_t xlo64 = (std::max)((int64_t)x0 + viewW - W1, (int64_t)0);
     const int64_t xhi64 = (std::min)((int64_t)x0, (int64_t)v.imageW_ - W1);
     const int64_t ylo64 = (std::max)((int64_t)y0 + viewH - H1, (int64_t)0);
@@ -260,16 +313,26 @@ bool OvFitR1(const OvValidity& v, int x0, int y0, int viewW, int viewH, int zoom
 // are x0 +- j * max(1, len / 8) for j = 1, 2, 3, ... (+ first), the first kOvMaxNeighbours
 // inside that range.
 std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, int viewW, int viewH,
-                                          int everyPasses, int maxZoom, size_t maxBytes, int maxTextureDim,
+                                          int everyPasses, double maxZoom, size_t maxBytes, int maxTextureDim,
                                           const std::function<bool()>& cancelled) {
     std::vector<OvStop> stops;
     auto giveUp = [&cancelled] { return cancelled && cancelled(); };
     const auto& P = path.points;
     const int nRows = (int)path.rows.size();
     if (viewW <= 0 || viewH <= 0 || nRows == 0 || P.size() < 2) return stops;
-    if ((int64_t)map.imageW < 2 * (int64_t)viewW || (int64_t)map.imageH < 2 * (int64_t)viewH) return stops;
-    const int Kmax = ZoomLog2(maxZoom);
-    if (Kmax < 1) return stops;
+    // Zooms to try, the same for every block: the largest the image allows (R1 never fits a
+    // larger one anywhere), then smaller by kOvZoomBackoff each time, ending at kOvMinZoom.
+    double zooms[kOvMaxZoomTries];
+    int nZooms = 0;
+    const double z0 = OvZoomForImage(maxZoom, viewW, viewH, map.imageW, map.imageH);
+    if (!(z0 >= kOvMinZoom)) return stops;
+    for (double z = z0; nZooms < kOvMaxZoomTries; z *= kOvZoomBackoff) {
+        if (z <= kOvMinZoom) {
+            zooms[nZooms++] = kOvMinZoom;
+            break;
+        }
+        zooms[nZooms++] = z;
+    }
     OvValidity v;
     v.Build(map);
 
@@ -332,14 +395,15 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
             }
 
         bool placed = false;
-        for (int K = Kmax; K >= 1 && !placed; K--) {
-            const int Z = 1 << K;
-            if ((int64_t)Z * viewW > map.imageW || (int64_t)Z * viewH > map.imageH) continue;
-            const int prefY = (int)FloorDiv((int64_t)top + bottom - (int64_t)Z * viewH, 2);
+        for (int zi = 0; zi < nZooms && !placed; zi++) {
+            const double Z = zooms[zi];
+            // The exact rect centred on the band vertically and on R0 horizontally (for Z = 2^K
+            // the halves are exact, so these are the origins the integer form gave).
+            const int prefY = (int)std::floor(((double)top + bottom - Z * viewH) / 2);
             for (int si = 0; si < nSpots && !placed; si++) {
                 if (giveUp()) return {};
                 const int x0 = spots[si];
-                const int prefX = x0 - (int)FloorDiv((int64_t)(Z - 1) * viewW, 2);
+                const int prefX = x0 - (int)std::floor((Z * viewW - viewW) / 2);
                 int x1 = 0, y1 = 0;
                 if (!OvFitR1(v, x0, row.y, viewW, viewH, Z, prefX, prefY, &x1, &y1)) continue;
                 OvStop st;
@@ -353,6 +417,7 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
                 st.zoom = Z;
                 st.x1 = x1;
                 st.y1 = y1;
+                if (!OvViewOffset(&st, viewW, viewH)) continue;  // (cannot fail: R1 holds R0)
                 const OvLayout lay = LayoutFor(st, viewW, viewH);
                 if (OvLayoutBytes(lay) > maxBytes || OvLayoutMaxDim(lay) > maxTextureDim) continue;
                 stops.push_back(st);
@@ -369,15 +434,19 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
 
 OvLayout LayoutFor(const OvStop& stop, int viewW, int viewH) {
     OvLayout L;
-    const int K = ZoomLog2(stop.zoom);
+    const int K = OvZoomDepth(stop.zoom);
     if (K < 1 || viewW <= 0 || viewH <= 0) return L;
-    const int Z = 1 << K;
+    const int64_t W1 = OvR1Size(stop.zoom, viewW), H1 = OvR1Size(stop.zoom, viewH);
+    if (W1 > INT_MAX || H1 > INT_MAX) return L;
     L.K = K;
+    L.zoom = stop.zoom;
+    L.hx = stop.hx;
+    L.hy = stop.hy;
     L.level[K] = {0, 0, viewW, viewH};
     for (int k = 0; k < K; k++) {
         OvLevel& lv = L.level[k];
-        PartialAxis(stop.x0 - stop.x1, viewW, Z, k, &lv.a, &lv.w);
-        PartialAxis(stop.y0 - stop.y1, viewH, Z, k, &lv.b, &lv.h);
+        LevelAxis(stop.x0 - stop.x1, stop.hx, viewW, stop.zoom, K, k, W1 >> k, &lv.a, &lv.w);
+        LevelAxis(stop.y0 - stop.y1, stop.hy, viewH, stop.zoom, K, k, H1 >> k, &lv.b, &lv.h);
     }
     return L;
 }
@@ -401,7 +470,7 @@ int OvLayoutMaxDim(const OvLayout& layout) {
 
 OvFrame FrameAt(const OvStop& stop, const OvLayout& layout, int, int, double scale) {
     OvFrame f;
-    const int K = ZoomLog2(stop.zoom);
+    const int K = OvZoomDepth(stop.zoom);
     f.ox = stop.x0;
     f.oy = stop.y0;
     if (K < 1) {
@@ -410,31 +479,34 @@ OvFrame FrameAt(const OvStop& stop, const OvLayout& layout, int, int, double sca
         f.offY[0] = (double)stop.y0 - stop.y1 - layout.level[0].b;
         return f;
     }
-    const int Z = 1 << K;
+    const double Z = stop.zoom;
+    double sc[kOvMaxLevels];
+    for (int i = 0; i <= K; i++) sc[i] = OvLevelScale(Z, i);
     double s = scale;
     if (!(s > 1)) s = 1;  // also NaN
     if (s > Z) s = Z;
     f.s = s;
     f.K = K;
-    // (s - 1) * d / (Z - 1): exact at s = 1 (ox = x0) and s = Z (ox = x1).
-    f.ox = stop.x0 - ((s - 1) * (double)(stop.x0 - stop.x1)) / (Z - 1);
-    f.oy = stop.y0 - ((s - 1) * (double)(stop.y0 - stop.y1)) / (Z - 1);
-    if (s >= Z) {
-        f.k = K - 1;
+    // R1-relative origin rx = d - (s - 1) * (d - hx) / (Z - 1): exactly d at s = 1 (ox = x0)
+    // and set to exactly hx at s = Z (the general form need not round to it for every Z).
+    const double dx = (double)(stop.x0 - stop.x1), dy = (double)(stop.y0 - stop.y1);
+    const double rx = s >= Z ? stop.hx : dx - ((s - 1) * (dx - stop.hx)) / (Z - 1);
+    const double ry = s >= Z ? stop.hy : dy - ((s - 1) * (dy - stop.hy)) / (Z - 1);
+    f.ox = stop.x1 + rx;
+    f.oy = stop.y1 + ry;
+    int k = 0;
+    while (k < K - 1 && sc[k + 1] <= s) k++;
+    f.k = k;
+    f.m = s / sc[k];  // ratio sc_(k+1) / sc_k at the octave's end: 2, or Z / 2^(K-1) in (1, 2]
+    if (s >= sc[k + 1]) {
         f.f = 1;
-        f.m = 2;
-    } else {
-        int k = 0;
-        while (k < K - 1 && (double)(2 << k) <= s) k++;
-        f.k = k;
-        f.m = s / (double)(1 << k);
-        f.f = (std::min)(1.0, (std::max)(0.0, std::log2(f.m)));
+    } else {  // log2(ratio) is exactly 1 for the 2x octaves, so these match log2(m) there
+        f.f = (std::min)(1.0, (std::max)(0.0, std::log2(f.m) / std::log2(sc[k + 1] / sc[k])));
     }
     for (int i = 0; i <= K; i++) {
-        const double p = (double)(1 << i);
-        f.scale[i] = s / p;
-        f.offX[i] = (f.ox - stop.x1) / p - layout.level[i].a;
-        f.offY[i] = (f.oy - stop.y1) / p - layout.level[i].b;
+        f.scale[i] = s / sc[i];
+        f.offX[i] = (i < K ? rx : rx - stop.hx) / sc[i] - layout.level[i].a;  // the hold's grid starts at V
+        f.offY[i] = (i < K ? ry : ry - stop.hy) / sc[i] - layout.level[i].b;
     }
     f.atRest = s == 1;
     f.hold = s >= Z;
@@ -450,9 +522,9 @@ double Smootherstep(double p) {
     return p * p * p * (p * (p * 6 - 15) + 10);
 }
 
-double OvZoomScale(int zoom, double p) {
-    if (zoom <= 1) return 1;
-    return std::pow((double)zoom, Smootherstep(p));
+double OvZoomScale(double zoom, double p) {
+    if (!(zoom > 1)) return 1;
+    return std::pow(zoom, Smootherstep(p));
 }
 
 int OvBrakeDistance(double pxPerRefresh, int refreshes) {
@@ -529,4 +601,172 @@ void OvReduceRow(const uint16_t* in0, const uint16_t* in1, uint16_t* out, int ou
         for (int c = 0; c < 4; c++)
             o[c] = (uint16_t)(((uint32_t)a[c] + a[c + 4] + b[c] + b[c + 4] + 2) >> 2);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Area-weighted downscale.
+
+double OvAreaReducer::EdgeX(int i) const { return offX_ + (i >= outW_ ? spanW_ : (double)i * spanW_ / outW_); }
+
+double OvAreaReducer::EdgeY(int j) const { return offY_ + (j >= outH_ ? spanH_ : (double)j * spanH_ / outH_); }
+
+bool OvAreaReducer::Init(int inW, double offX, double spanW, int outW, double offY, double spanH, int outH) {
+    *this = OvAreaReducer{};
+    if (!(outW > 0 && outH > 0 && spanW >= outW && spanH >= outH && offX >= 0 && offY >= 0 && offX + spanW <= inW))
+        return false;
+    inW_ = inW;
+    outW_ = outW;
+    outH_ = outH;
+    offX_ = offX;
+    offY_ = offY;
+    spanW_ = spanW;
+    spanH_ = spanH;
+    x0_.resize((size_t)outW);
+    xn_.resize((size_t)outW);
+    wi_.resize((size_t)outW);
+    wsumX_.resize((size_t)outW);
+    for (int i = 0; i < outW; i++) {
+        // Input texel x covers [x, x + 1); every one from floor(e0) to ceil(e1) - 1 overlaps
+        // [e0, e1) by a positive amount (e1 - e0 >= 1 up to rounding).
+        const double e0 = EdgeX(i), e1 = EdgeX(i + 1);
+        const int xa = (int)std::floor(e0), xb = (std::min)((int)std::ceil(e1), inW);
+        x0_[(size_t)i] = xa;
+        wi_[(size_t)i] = wx_.size();
+        double sum = 0;
+        for (int x = xa; x < xb; x++) {
+            const double w = (std::min)(e1, x + 1.0) - (std::max)(e0, (double)x);
+            wx_.push_back(w);
+            sum += w;
+        }
+        xn_[(size_t)i] = xb - xa;
+        wsumX_[(size_t)i] = sum;
+    }
+    rowH_.assign((size_t)outW * 3, 0);
+    for (auto& a : acc_) a.assign((size_t)outW * 3, 0);
+    out_.assign((size_t)outW * 4, 0);
+    return true;
+}
+
+void OvAreaReducer::Push(const uint16_t* in, const std::function<void(int, const uint16_t*)>& emit) {
+    const int y = nextIn_++;
+    if (outW_ <= 0 || nextOut_ >= outH_ || y + 1.0 <= offY_ || y >= offY_ + spanH_) return;
+    // Horizontal: the row's contribution to every output column (weights summing to wsumX_).
+    for (int i = 0; i < outW_; i++) {
+        const uint16_t* p = in + (size_t)x0_[(size_t)i] * 4;
+        const double* w = &wx_[wi_[(size_t)i]];
+        double b = 0, g = 0, r = 0;
+        for (int t = 0; t < xn_[(size_t)i]; t++, p += 4) {
+            b += w[t] * p[0];
+            g += w[t] * p[1];
+            r += w[t] * p[2];
+        }
+        rowH_[(size_t)i * 3 + 0] = b;
+        rowH_[(size_t)i * 3 + 1] = g;
+        rowH_[(size_t)i * 3 + 2] = r;
+    }
+    // Vertical: [y, y + 1) meets at most the two open output rows (output rows are >= 1 tall).
+    const double y0 = y, y1 = y + 1.0;
+    for (int t = 0; t < 2; t++) {
+        const int j = nextOut_ + t;
+        if (j >= outH_) break;
+        const double wy = (std::min)(y1, EdgeY(j + 1)) - (std::max)(y0, EdgeY(j));
+        if (wy <= 0) continue;
+        double* a = acc_[t].data();
+        for (size_t c = 0; c < rowH_.size(); c++) a[c] += wy * rowH_[c];
+        wsumY_[t] += wy;
+    }
+    // Emit the rows this one completes (their bottom edge is at or above y + 1).
+    while (nextOut_ < outH_ && EdgeY(nextOut_ + 1) <= y1) {
+        const double* a = acc_[0].data();
+        for (int i = 0; i < outW_; i++) {
+            const double inv = 1.0 / (wsumX_[(size_t)i] * wsumY_[0]);
+            for (int c = 0; c < 3; c++) {
+                const double v = a[(size_t)i * 3 + c] * inv;
+                out_[(size_t)i * 4 + c] = v >= 65535 ? (uint16_t)65535 : v > 0 ? (uint16_t)std::floor(v + 0.5) : (uint16_t)0;
+            }
+            out_[(size_t)i * 4 + 3] = 0;
+        }
+        emit(nextOut_, out_.data());
+        std::swap(acc_[0], acc_[1]);
+        std::fill(acc_[1].begin(), acc_[1].end(), 0.0);
+        wsumY_[0] = wsumY_[1];
+        wsumY_[1] = 0;
+        nextOut_++;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Pyramid build.
+
+bool OvPyramidBuilder::Init(const OvLayout& layout, uint32_t* const pixels[kOvMaxLevels]) {
+    *this = OvPyramidBuilder{};
+    const int K = layout.K;
+    if (K < 1 || K > kOvMaxK || OvZoomDepth(layout.zoom) != K) return false;
+    const OvLevel& hl = layout.level[K];
+    if (hl.a != 0 || hl.b != 0 || hl.w <= 0 || hl.h <= 0) return false;
+    const int64_t W0 = OvR1Size(layout.zoom, hl.w), H0 = OvR1Size(layout.zoom, hl.h);
+    if (W0 <= 0 || H0 <= 0 || W0 > INT_MAX || H0 > INT_MAX) return false;
+    for (int k = 0; k <= K; k++) {
+        const OvLevel& l = layout.level[k];
+        const int64_t fullW = k < K ? W0 >> k : hl.w, fullH = k < K ? H0 >> k : hl.h;
+        if (!pixels[k] || l.a < 0 || l.b < 0 || l.w <= 0 || l.h <= 0 || l.a + l.w > fullW || l.b + l.h > fullH)
+            return false;
+    }
+    pow2_ = layout.zoom == (double)(1 << K);
+    // The zoomed-out view lies in R1 (at R1's origin when Z = 2^K: the cascade's level K).
+    if (!(layout.hx >= 0 && layout.hy >= 0 && layout.hx + layout.zoom * hl.w <= (double)W0 &&
+          layout.hy + layout.zoom * hl.h <= (double)H0) ||
+        (pow2_ && (layout.hx != 0 || layout.hy != 0))) {
+        pow2_ = false;
+        return false;
+    }
+    L_ = layout;
+    W0_ = (int)W0;
+    H0_ = (int)H0;
+    top_ = pow2_ ? K : K - 1;
+    for (int k = 0; k <= K; k++) px_[k] = pixels[k];
+    for (int k = 0; k <= top_; k++)
+        for (auto& r : rows_[k]) r.assign((size_t)(W0_ >> k) * 4, 0);
+    if (!pow2_) {
+        const double q = (double)(1 << (K - 1));
+        if (!hold_.Init(W0_ >> (K - 1), layout.hx / q, layout.zoom * hl.w / q, hl.w, layout.hy / q, layout.zoom * hl.h / q,
+                        hl.h)) {
+            *this = OvPyramidBuilder{};
+            return false;
+        }
+    }
+    return true;
+}
+
+void OvPyramidBuilder::Row(const uint8_t* rgb) {
+    if (L_.K < 1 || next_ >= H0_) return;
+    const int r = next_++;
+    const int K = L_.K;
+    const OvLevel& l0 = L_.level[0];
+    if (r >= l0.b && r < l0.b + l0.h) {
+        const uint8_t* s = rgb + (size_t)l0.a * 3;
+        uint32_t* d = px_[0] + (size_t)(r - l0.b) * l0.w;
+        for (int i = 0; i < l0.w; i++, s += 3)
+            d[i] = 0xFF000000u | ((uint32_t)s[0] << 16) | ((uint32_t)s[1] << 8) | s[2];
+    }
+    OvDecodeRgbRow(rgb, rows_[0][r & 1].data(), W0_);
+    int j = r;  // row index at level k
+    for (int k = 0; k < top_; k++) {
+        if ((j & 1) == 0) return;  // an even row waits for its partner
+        j >>= 1;                   // the level k + 1 row the pair makes
+        uint16_t* dst = rows_[k + 1][j & 1].data();
+        OvReduceRow(rows_[k][0].data(), rows_[k][1].data(), dst, W0_ >> (k + 1));
+        const OvLevel& l = L_.level[k + 1];
+        if (j >= l.b && j < l.b + l.h) OvEncodeRow(dst + (size_t)l.a * 4, px_[k + 1] + (size_t)(j - l.b) * l.w, l.w);
+    }
+    if (!pow2_) {  // here k == top_ == K - 1: level K - 1 row j is complete
+        uint32_t* hold = px_[K];
+        const int w = L_.level[K].w;
+        hold_.Push(rows_[K - 1][j & 1].data(),
+                   [hold, w](int jj, const uint16_t* lin) { OvEncodeRow(lin, hold + (size_t)jj * w, w); });
+    }
+}
+
+bool OvPyramidBuilder::Done() const {
+    return L_.K >= 1 && next_ == H0_ && (pow2_ || hold_.RowsDone() == L_.level[L_.K].h);
 }

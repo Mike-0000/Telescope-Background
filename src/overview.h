@@ -29,8 +29,10 @@ constexpr double kOvBrakeSeconds = 1.5;
 constexpr double kOvSettleSeconds = 0.8;
 constexpr double kOvLandSeconds = 0.6;
 constexpr double kOvLaunchSeconds = 1.5;
-constexpr double kOvStageLeadSeconds = 20;    // stage job starts this long before the brake
-constexpr double kOvStageLeadSeconds8x = 60;  // ... when the stop zooms 8x
+constexpr double kOvStageLeadSeconds = 20;    // stage job starts this long before the brake,
+constexpr double kOvStageReadRate = 60.0 * (1 << 20);  // plus its R1 tile bytes at 60 MB/s (OvStageLeadSeconds)
+constexpr double kOvStageMinLeadShare = 0.5;  // a stop not yet staging is skipped when its brake is nearer than
+                                              // this share of its lead (60 MB/s is pessimistic on SSDs)
 constexpr double kOvTailSeconds = 30;         // no overview whose launch ends this close to the tour's end
 constexpr double kOvMaxTickGap = 30;          // a longer gap between ticks (or pause) cancels and frees memory
 constexpr double kOvMaxDt = 0.1;              // overview clock step per tick, at most (or frameN + 1 refreshes)
@@ -129,7 +131,8 @@ private:
 
     // Settings (from Reset).
     bool enabled_ = false;
-    int everyPasses_ = 4, zoom_ = 4;
+    int everyPasses_ = 4;
+    double zoom_ = 4;
     double zoomSeconds_ = 6, holdSeconds_ = 8;
     int viewW_ = 0, viewH_ = 0, maxTextureDim_ = 0;
     std::wstring cachePath_;
@@ -164,6 +167,13 @@ private:
 
 // The pan path as plain data for the plan (PanPath::Points/Point and PanPath::Rows).
 OvPath OvPathFrom(const PanPath& path);
+
+// Bytes of the cache tiles a stop's stage job reads (R1 rounded out to whole tiles), and the
+// lead it gets: the stage job starts kOvStageLeadSeconds + bytes / kOvStageReadRate before the
+// brake (about 23 s at 4x and 67 s at 16x on 2560x1440). If staging is still not ready at the
+// brake, the pan cruises through that stop.
+double OvStageReadBytes(const OvStop& stop, int viewW, int viewH);
+double OvStageLeadSeconds(const OvStop& stop, int viewW, int viewH);
 
 // --check-overviews [W H]: plans the overviews of every prepared image for a W x H view (default:
 // the virtual screen) with the settings in config.ini and independently re-checks each R1

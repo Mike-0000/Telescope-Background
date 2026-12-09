@@ -8,6 +8,12 @@
 - Running a newer Setup over an existing install updates it and keeps your images, progress
   and settings. Uninstall in **Settings > Apps > Installed apps > Telescope Background**.
 
+**New in 1.3.0**
+
+- **Any zoom-out level:** the overview's zoom is no longer limited to 2×, 4× or 8×. Set any
+  value from 1.5× to 16× on the **Overview** page in Settings. Where an image has no room for
+  the full zoom, the view pulls back as far as the image allows.
+
 **New in 1.2.0**
 
 - **Overviews:** every 4 passes the pan eases to a stop, zooms out to show the passes it has
