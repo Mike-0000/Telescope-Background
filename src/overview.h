@@ -170,15 +170,20 @@ OvPath OvPathFrom(const PanPath& path);
 
 // Bytes of the cache tiles a stop's stage job reads (R1 rounded out to whole tiles), and the
 // lead it gets: the stage job starts kOvStageLeadSeconds + bytes / kOvStageReadRate before the
-// brake (about 23 s at 4x and 67 s at 16x on 2560x1440). If staging is still not ready at the
-// brake, the pan cruises through that stop.
+// brake (about 23 s at 4x, 67 s at 16x and 104 s at 21.6x, the most a 55320-wide image allows,
+// on 2560x1440). If staging is still not ready at the brake, the pan cruises through that stop;
+// a stop too near to stage in time is skipped (kOvStageMinLeadShare).
 double OvStageReadBytes(const OvStop& stop, int viewW, int viewH);
 double OvStageLeadSeconds(const OvStop& stop, int viewW, int viewH);
 
-// --check-overviews [W H]: plans the overviews of every prepared image for a W x H view (default:
-// the virtual screen) with the settings in config.ini and independently re-checks each R1
-// against the validity map (inside the image, valid blocks only, contains R0, stop mid-row with
-// AtPixel(dist) == (x0, y0)), like --check-paths. Reads caches and config.ini, writes nothing.
+// --check-overviews [W H] [--zoom Z]: plans the overviews of every prepared image for a W x H view
+// (default: the virtual screen) with the settings in config.ini (--zoom Z in place of
+// overview_zoom) and independently re-checks each R1 against the validity map (inside the
+// image, valid blocks only, contains R0, stop mid-row with AtPixel(dist) == (x0, y0)), like
+// --check-paths. Per image it prints the size, the largest zoom the image allows, the zooms
+// the stops got and, for the largest, the disk read and staging lead, and for each block
+// without an overview, why (where the smallest zoom fits along its pass, and how far the valid
+// area reaches around the view at its stop). Reads caches and config.ini, writes nothing.
 // argv as in wWinMain (argv[1] = "--check-overviews"); sources = the image list
 // (main.cpp's ListSources(cfg.imagesDir, cfg.cacheDir)). Returns 0 if every check passed.
 int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& sources);

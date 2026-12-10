@@ -84,8 +84,9 @@ void WriteDefaultConfig(const std::wstring& path) {
         L"overview=1\r\n"
         L"; Passes between overviews (1-64).\r\n"
         L"overview_every_passes=4\r\n"
-        L"; How far to zoom out, 1.5 to 16 times (decimals allowed, e.g. 5.5). Where that much does\r\n"
-        L"; not fit the image, the overview zooms out as far as it can.\r\n"
+        L"; How far to zoom out, 1.5 to 64 times (decimals allowed, e.g. 5.5). Where that much does\r\n"
+        L"; not fit the image, the overview zooms out as far as it can, so a high value means as far as\r\n"
+        L"; each image allows. Large zooms read much more of the image before each overview.\r\n"
         L"overview_zoom=4\r\n"
         L"; Seconds each zoom (out, and back in) takes (1-60).\r\n"
         L"overview_zoom_seconds=6\r\n"
@@ -178,7 +179,7 @@ Config LoadConfig() {
     if (!(every >= 1)) every = 1;
     if (every > 64) every = 64;
     c.overviewEveryPasses = (int)every;
-    // overview_zoom: any decimal in [1.5, 16], also written with a decimal comma ("5,5", as typed
+    // overview_zoom: any decimal in [1.5, 64], also written with a decimal comma ("5,5", as typed
     // where that is the custom). Only this key: the others stay as ReadNum reads them.
     double zoom = c.overviewZoom;
     {
@@ -192,7 +193,7 @@ Config LoadConfig() {
         const double v = z.empty() ? 0 : wcstod(z.c_str(), &end);
         if (!z.empty() && end != z.c_str()) zoom = v;
     }
-    c.overviewZoom = zoom != zoom ? 4.0 : zoom < 1.5 ? 1.5 : zoom > 16 ? 16.0 : zoom;  // NaN -> the default
+    c.overviewZoom = zoom != zoom ? 4.0 : zoom < 1.5 ? 1.5 : zoom > 64 ? 64.0 : zoom;  // NaN -> the default
     c.overviewZoomSeconds = ReadNum(path, S, L"overview_zoom_seconds", c.overviewZoomSeconds);
     if (!(c.overviewZoomSeconds >= 1)) c.overviewZoomSeconds = 1;
     if (c.overviewZoomSeconds > 60) c.overviewZoomSeconds = 60;

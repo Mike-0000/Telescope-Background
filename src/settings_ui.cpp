@@ -120,7 +120,7 @@ const wchar_t* kPageIcons[kPageCount] = {L"", L"", L"", L""};
 // its hold, in seconds (the phase lengths in overview.h: 1.5 + 0.8 + 0.6 + 1.5).
 constexpr double kOverviewRampSeconds = 4.4;
 // The overview zoom, as LoadConfig clamps overview_zoom.
-constexpr double kMinOverviewZoom = 1.5, kMaxOverviewZoom = 16;
+constexpr double kMinOverviewZoom = 1.5, kMaxOverviewZoom = 64;
 
 enum class Font { Body, Semibold, Caption, Section, Title, Icon, SideTitle };
 
@@ -570,8 +570,9 @@ void SettingsWindow::Build() {
     AddNumber(kPageOverview, F, y, 76, ID_OV_HOLD_ED, ID_OV_HOLD_UD, 0, 600);
     AddLabel(kPageOverview, L"seconds", U, y + 4, 100, 22);
     y += 40;
-    AddCaption(kPageOverview, L"", X, y, W, 20, ID_OV_ZOOM_HINT);  // a line for zooms above 8 (UpdateEnables)
-    y += 32;
+    // Two lines for zooms above 8 (UpdateEnables), with room for their descenders at 150% and above.
+    AddCaption(kPageOverview, L"", X, y, W, 38, ID_OV_ZOOM_HINT);
+    y += 50;
     // Timing panel (painted in Paint(), like the estimate panel on the Motion page).
     HWND o1 = AddLabel(kPageOverview, L"Estimated timing", X + 20, y + 12, W - 40, 22, Font::Semibold);
     HWND o2 = AddLabel(kPageOverview, L"Calculating...", X + 20, y + 36, W - 40, 40, Font::Body, ID_OV_SUMMARY);
@@ -849,10 +850,13 @@ double SettingsWindow::ZoomFromUi() const {
     return std::lround(v * 10) == std::lround(saved_.overviewZoom * 10) ? saved_.overviewZoom : v;
 }
 
-// The zoom field's arrows, and the up and down keys in it: to the next half in that direction.
+// The zoom field's arrows, and the up and down keys in it: to the next step in that direction,
+// on a grid of halves up to 8x, wholes to 16x, twos to 32x and fours to 64x.
 void SettingsWindow::StepZoom(int dir) {
-    const double v = ZoomFromUi() * 2;
-    const double next = (dir > 0 ? std::floor(v + 1e-6) + 1 : std::ceil(v - 1e-6) - 1) / 2;
+    const double v = ZoomFromUi();
+    const double step = dir > 0 ? (v < 8 - 1e-6 ? 0.5 : v < 16 - 1e-6 ? 1 : v < 32 - 1e-6 ? 2 : 4)
+                                : (v > 32 + 1e-6 ? 4 : v > 16 + 1e-6 ? 2 : v > 8 + 1e-6 ? 1 : 0.5);
+    const double next = dir > 0 ? (std::floor(v / step + 1e-6) + 1) * step : (std::ceil(v / step - 1e-6) - 1) * step;
     SetWindowTextW(Ctl(ID_OV_ZOOM_ED),
                    OneDecimal((std::min)(kMaxOverviewZoom, (std::max)(kMinOverviewZoom, next))).c_str());
 }
@@ -991,10 +995,11 @@ void SettingsWindow::UpdateEnables() {
     SetWindowTextW(Ctl(ID_OV_ZOOM_NOTE),
                    Fmt(L"an area %s screens wide and tall", OneDecimal(zoom).c_str()).c_str());
     // The wide view is read from the image before each overview, and its area grows with the
-    // square of the zoom.
+    // square of the zoom; each image stops the view at the largest zoom it allows.
     SetWindowTextW(Ctl(ID_OV_ZOOM_HINT),
                    overview && std::lround(zoom * 10) > 80
-                       ? L"Above 8×, a much larger part of the image is read before each overview."
+                       ? L"Larger zooms read much more of the image before each overview. The view stops at what "
+                         L"each image allows, so a high value pulls back as far as each image can."
                        : L"");
 }
 

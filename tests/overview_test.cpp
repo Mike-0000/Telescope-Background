@@ -234,7 +234,7 @@ void TestCascade() {
 void TestMotion() {
     CHECK(Smootherstep(0) == 0 && Smootherstep(1) == 1 && Smootherstep(-1) == 0 && Smootherstep(2) == 1, "smootherstep ends");
     CHECK(std::fabs(Smootherstep(0.5) - 0.5) < 1e-15, "smootherstep mid");
-    for (double z : {1.5, 2.0, 3.0, 4.0, 5.5, 8.0, 12.0, 16.0, 3.4}) {
+    for (double z : {1.5, 2.0, 3.0, 4.0, 5.5, 8.0, 12.0, 16.0, 3.4, 20.0, 32.0, 48.0, 64.0}) {
         CHECK(OvZoomScale(z, 0) == 1 && OvZoomScale(z, 1) == z, "zoom scale ends %g", z);
         double prev = 1;
         for (int i = 1; i <= 1000; i++) {
@@ -395,10 +395,10 @@ void TestValidityAndFit() {
                 CHECK(v.RectValid(x, y, w, h) == NaiveValid(s, skip, x, y, w, h), "RectValid(%d,%d,%d,%d) skip=%d", x,
                       y, w, h, (int)skip);
             }
-            const double zs[] = {4, 2, 8, 1.5, 3, 5.5, 12, 16, 2.37, 6.8};
-            for (int t = 0; t < 80; t++) {
-                const double Z = zs[t % 10];
-                const int wm = (int)(170 / Z), hm = (int)(120 / Z);
+            const double zs[] = {4, 2, 8, 1.5, 3, 5.5, 12, 16, 2.37, 6.8, 20, 32, 48, 64, 40.5};
+            for (int t = 0; t < 300; t++) {
+                const double Z = zs[t % 15];
+                const int wm = (std::max)(2, (int)(170 / Z)), hm = (std::max)(2, (int)(120 / Z));
                 const int w = rng.Int((std::max)(2, wm / 2), wm), h = rng.Int((std::max)(2, hm / 2), hm);
                 int x0 = 0, y0 = 0;
                 for (int k = 0; k < 200; k++) {  // mostly valid R0, sometimes not
@@ -639,10 +639,10 @@ OvStop StopAt(double Z, int dx, int dy, int w, int h, int x1 = 1000, int y1 = 10
 
 void TestLayout() {
     Rng rng(5);
-    const double zs[] = {2, 4, 8, 16, 1.5, 3, 5.5, 12, 1.9, 2.01, 4.4, 7.77, 15.2};
+    const double zs[] = {2, 4, 8, 16, 1.5, 3, 5.5, 12, 1.9, 2.01, 4.4, 7.77, 15.2, 20, 32, 48, 64, 40.5, 63.9, 16.5};
     const int nz = (int)(sizeof zs / sizeof zs[0]);
-    for (int t = 0; t < 600; t++) {
-        const double Z = t < 2 * nz ? zs[t % nz] : 1.5 + rng.Int(0, 14500) / 1000.0;
+    for (int t = 0; t < 800; t++) {
+        const double Z = t < 2 * nz ? zs[t % nz] : 1.5 + rng.Int(0, 62500) / 1000.0;
         const int w = rng.Int(5, 60), h = rng.Int(4, 40);
         const int mx = (int)OvR1Size(Z, w) - w, my = (int)OvR1Size(Z, h) - h;  // R0 offsets allowed
         const int dx = t % 7 == 0 ? 0 : t % 7 == 1 ? mx : rng.Int(0, mx);
@@ -661,6 +661,13 @@ void TestLayout() {
     CheckLayout(st, 2560, 1440, "4x 2560x1440");
     st = StopAt(8, 7 * 2560 / 3, 7 * 1440 / 3, 2560, 1440);
     CheckLayout(st, 2560, 1440, "8x 2560x1440");
+    // 64x (K = 6): five partial levels of the 4x shape, all of R1 at 1/32, then the hold.
+    st = StopAt(64, 63 * 2560 / 2, 63 * 1440 / 2, 2560, 1440);
+    const OvLayout L64 = LayoutFor(st, 2560, 1440);
+    CHECK(L64.K == 6 && OvLayoutMaxDim(L64) == 5124 && L64.level[5].w == 5120 && L64.level[5].h == 2880 &&
+              OvLayoutBytes(L64) == (size_t)4 * (5 * 5124 * 2884 + 5120 * 2880 + 2560 * 1440) && OvLayoutBytes(L64) <= kOvStageBudget,
+          "64x layout: K %d, bytes %zu, max dim %d", L64.K, OvLayoutBytes(L64), OvLayoutMaxDim(L64));
+    CheckLayout(st, 2560, 1440, "64x 2560x1440");
     st = StopAt(2, 2560, 0, 2560, 1440);
     const OvLayout L2 = LayoutFor(st, 2560, 1440);
     CHECK(L2.level[0].a == 0 && L2.level[0].w == 5120 && L2.level[0].h == 2880, "2x level 0 is all of R1");
@@ -675,7 +682,9 @@ void TestLayout() {
     const Real reals[] = {{16, 2560, 1440, true},  {12, 2560, 1440, true},  {5.5, 2560, 1440, true}, {3, 2560, 1440, true},
                           {1.5, 2560, 1440, true}, {16, 3840, 2160, false}, {13.6, 3840, 2160, true}, {16, 7680, 1440, false},
                           {8, 7680, 1440, false},
-                          {7.2, 7680, 1440, false}, {6.12, 7680, 1440, true}, {4, 7680, 1440, true},  {1.5, 7680, 1440, true}};
+                          {7.2, 7680, 1440, false}, {6.12, 7680, 1440, true}, {4, 7680, 1440, true},  {1.5, 7680, 1440, true},
+                          {64, 2560, 1440, true},  {21.6, 2560, 1440, true}, {64, 1280, 720, true},  {48, 1920, 1080, true},
+                          {64, 3840, 2160, false}, {32, 3840, 2160, false},  {20, 2560, 1440, true}};
     for (const Real& r : reals) {
         const int mx = (int)OvR1Size(r.Z, r.w) - r.w, my = (int)OvR1Size(r.Z, r.h) - r.h;
         st = StopAt(r.Z, mx / 3, my, r.w, r.h);  // R0 at R1's bottom: the view offset is used
@@ -684,8 +693,10 @@ void TestLayout() {
         const int dim = OvLayoutMaxDim(L);
         char what[64];
         snprintf(what, sizeof what, "%gx %dx%d", r.Z, r.w, r.h);
-        printf("  layout %-16s R1 %6lldx%-6lld levels %d  stage %4.0f MB  max dim %5d\n", what, (long long)OvR1Size(r.Z, r.w),
-               (long long)OvR1Size(r.Z, r.h), L.K + 1, b / 1048576.0, dim);
+        const double strip = (double)OvR1Size(r.Z, r.w) * (std::min)((int64_t)kOvStripRows, OvR1Size(r.Z, r.h)) * 3;
+        printf("  layout %-16s R1 %6lldx%-6lld levels %d  stage %4.0f MB  max dim %5d  strip %4.0f MB%s\n", what,
+               (long long)OvR1Size(r.Z, r.w), (long long)OvR1Size(r.Z, r.h), L.K + 1, b / 1048576.0, dim, strip / 1048576.0,
+               OvR1Size(r.Z, r.w) > kOvMaxStripWidth ? " (over the strip limit)" : "");
         CHECK((b <= kOvStageBudget && dim <= kOvMaxTextureDim) == r.fits, "%s: fits %d (bytes %zu, dim %d)", what,
               (int)r.fits, b, dim);
         CheckLayout(st, r.w, r.h, what);
@@ -695,42 +706,67 @@ void TestLayout() {
 // ---------------------------------------------------------------------------------------
 // Zoom geometry.
 
+std::vector<double> ZoomList(double maxZoom, int vw, int vh, int W, int H);
+
 void TestZoomGeometry() {
     const struct {
         double z;
         int K;
     } depths[] = {{1.5, 1}, {1.99, 1}, {2, 1}, {2.0001, 2}, {3, 2}, {4, 2}, {4.5, 3}, {5.5, 3}, {8, 3},
-                  {8.01, 4}, {12, 4}, {16, 4}, {1.49, 0}, {16.01, 0}, {0, 0}, {-4, 0}, {1e9, 0}};
+                  {8.01, 4}, {12, 4}, {16, 4}, {16.01, 5}, {20, 5}, {32, 5}, {32.01, 6}, {48, 6}, {64, 6},
+                  {1.49, 0}, {64.01, 0}, {0, 0}, {-4, 0}, {1e9, 0}};
     for (const auto& d : depths) CHECK(OvZoomDepth(d.z) == d.K, "depth(%g) = %d, want %d", d.z, OvZoomDepth(d.z), d.K);
     CHECK(OvZoomDepth(std::nan("")) == 0 && OvR1Size(std::nan(""), 100) == 0, "NaN zoom");
     CHECK(OvR1Size(5.5, 7) == 40 && OvR1Size(4, 7) == 28 && OvR1Size(1.5, 7) == 11 && OvR1Size(3, 2561) == 7684 &&
               OvR1Size(16, 2560) == 40960 && OvR1Size(12, 1440) == 17280 && OvR1Size(5.5, 2561) == 14088 &&
-              OvR1Size(1.4, 10) == 0 && OvR1Size(4, 0) == 0,
+              OvR1Size(1.4, 10) == 0 && OvR1Size(4, 0) == 0 && OvR1Size(64, 2560) == 163840 && OvR1Size(48, 7) == 352 &&
+              OvR1Size(20, 3) == 64 && OvR1Size(21.6, 2560) == 55296 && OvR1Size(64.5, 10) == 0,
           "R1 sizes");
+    CHECK(OvR1Size(64, 2560) <= kOvMaxStripWidth && OvR1Size(64, 3840) > kOvMaxStripWidth, "strip width at 64x");
     CHECK(OvLevelScale(5.5, 0) == 1 && OvLevelScale(5.5, 2) == 4 && OvLevelScale(5.5, 3) == 5.5 && OvLevelScale(8, 3) == 8 &&
-              OvLevelScale(1.5, 1) == 1.5,
+              OvLevelScale(1.5, 1) == 1.5 && OvLevelScale(48, 5) == 32 && OvLevelScale(48, 6) == 48 && OvLevelScale(64, 6) == 64,
           "level scales");
     // The largest zoom whose R1 fits: exact cases, then random sizes.
     CHECK(OvZoomForImage(16, 2560, 1440, 55320, 57844) == 16, "16x fits a big image");
     CHECK(OvZoomForImage(16, 7680, 1440, 55320, 57844) == 55320.0 / 7680, "7680-wide view: %.9f",
           OvZoomForImage(16, 7680, 1440, 55320, 57844));
     CHECK(OvZoomForImage(4, 320, 180, 600, 2000) == 1.875 && OvZoomForImage(4, 320, 180, 470, 2000) == 0 &&
-              OvZoomForImage(1.2, 320, 180, 6000, 6000) == 0 && OvZoomForImage(99, 320, 180, 60000, 60000) == 16,
+              OvZoomForImage(1.2, 320, 180, 6000, 6000) == 0 && OvZoomForImage(99, 320, 180, 60000, 60000) == 64,
           "zoom for image");
+    {  // the most a 55320-wide image allows on 2560x1440: 21.6x (R1 rounded to a multiple of 16 px)
+        const double z = OvZoomForImage(64, 2560, 1440, 55320, 57844);
+        CHECK(z > 21.6 && z < 21.61 && OvR1Size(z, 2560) == 55312, "55320-wide image: %.6f (R1 %lld)", z,
+              (long long)OvR1Size(z, 2560));
+    }
     Rng rng(41);
     for (int t = 0; t < 20000; t++) {
         const int w = rng.Int(1, 3000), h = rng.Int(1, 2000);
-        const int W = rng.Int(w, 20 * w), H = rng.Int(h, 20 * h);
-        const double want = t % 3 ? 1.5 + rng.Int(0, 14500) / 1000.0 : 16;
+        const int W = rng.Int(w, 70 * w), H = rng.Int(h, 70 * h);
+        const double want = t % 3 ? 1.5 + rng.Int(0, 62500) / 1000.0 : 64;
         const double z = OvZoomForImage(want, w, h, W, H);
         const double cap = (std::min)(want, (std::min)((double)W / w, (double)H / h));
         if (z == 0) {
-            CHECK(cap < kOvMinZoom + 8.0 / (std::min)(w, h), "no zoom although %g fits (%dx%d in %dx%d)", cap, w, h, W, H);
+            CHECK(cap < kOvMinZoom + 32.0 / (std::min)(w, h), "no zoom although %g fits (%dx%d in %dx%d)", cap, w, h, W, H);
             continue;
         }
         CHECK(z >= kOvMinZoom && z <= cap && OvR1Size(z, w) <= W && OvR1Size(z, h) <= H, "zoom %g for %dx%d in %dx%d", z, w, h, W, H);
-        // Lost at most the rounding to a multiple of 2^(K-1) <= 8 pixels per axis.
-        CHECK(z >= cap - 8.0 / (std::min)(w, h) - 1e-9, "zoom %g well below %g (%dx%d in %dx%d)", z, cap, w, h, W, H);
+        // Lost at most the rounding to a multiple of 2^(K-1) <= 32 pixels per axis.
+        CHECK(z >= cap - 32.0 / (std::min)(w, h) - 1e-9, "zoom %g well below %g (%dx%d in %dx%d)", z, cap, w, h, W, H);
+    }
+    // The fallback steps: from 64 they reach kOvMinZoom within kOvMaxZoomTries, each 0.85 of
+    // the last; from an image's own maximum they start right there.
+    {
+        const std::vector<double> zl = ZoomList(64, 10, 10, 100000, 100000);
+        bool steps = zl.size() == (size_t)kOvMaxZoomTries && zl.front() == 64 && zl.back() == kOvMinZoom;
+        for (size_t i = 1; i + 1 < zl.size(); i++) steps = steps && zl[i] == zl[i - 1] * kOvZoomBackoff && zl[i] > kOvMinZoom;
+        CHECK(steps && zl[zl.size() - 2] * kOvZoomBackoff <= kOvMinZoom, "fallback from 64x: %zu steps", zl.size());
+        const std::vector<double> zi = ZoomList(64, 2560, 1440, 55320, 57844);
+        CHECK(!zi.empty() && zi.front() == OvZoomForImage(64, 2560, 1440, 55320, 57844) && zi.size() == 18 && zi.back() == 1.5,
+              "fallback from a 55320-wide image: %zu steps from %g", zi.size(), zi.empty() ? 0 : zi.front());
+        for (double z : {1.5, 1.6, 1.76, 2.0, 4.0, 16.0, 63.0})
+            CHECK(ZoomList(z, 10, 10, 100000, 100000).size() <= (size_t)kOvMaxZoomTries &&
+                      ZoomList(z, 10, 10, 100000, 100000).back() == kOvMinZoom,
+                  "fallback from %g", z);
     }
 }
 
@@ -840,7 +876,7 @@ void TestHoldResample() {
         if (t < 256) rgb3[0] = rgb3[1] = rgb3[2] = (uint8_t)t;
         else
             for (auto& v : rgb3) v = (uint8_t)rng.Int(0, 255);
-        const double Z = t % 5 == 0 ? 1.5 : t % 5 == 1 ? 3 : t % 5 == 2 ? 5.5 : t % 5 == 3 ? 12 : 1.5 + rng.Int(0, 14500) / 1000.0;
+        const double Z = t % 5 == 0 ? 1.5 : t % 5 == 1 ? 3 : t % 5 == 2 ? 5.5 : t % 5 == 3 ? 48 : 1.5 + rng.Int(0, 62500) / 1000.0;
         const int K = OvZoomDepth(Z), q = 1 << (K - 1);
         const int w = rng.Int(1, 40), h = rng.Int(1, 20);
         const int iw = (int)(OvR1Size(Z, w) / q), ih = (int)(OvR1Size(Z, h) / q);
@@ -902,14 +938,15 @@ void ReferencePyramid(const std::vector<uint8_t>& rgb, int W0, int H0, const OvL
 
 void TestPyramid() {
     Rng rng(23);
-    const double zs[] = {2, 4, 8, 16, 1.5, 3, 5.5, 12, 1.75, 2.5, 6.25, 9.9, 15.5};
+    const double zs[] = {2, 4, 8, 16, 1.5, 3, 5.5, 12, 1.75, 2.5, 6.25, 9.9, 15.5, 32, 64, 20, 48, 40.5};
+    const int nz = (int)(sizeof zs / sizeof zs[0]);
     const uint8_t* enc = OvLinearToSrgb();
     int runs = 0;
-    for (int t = 0; t < 78; t++) {
-        const double Z = zs[t % 13];
+    for (int t = 0; t < 6 * nz; t++) {
+        const double Z = zs[t % nz];
         const int K = OvZoomDepth(Z);
         const bool pow2 = Z == (double)(1 << K);
-        const int w = rng.Int(3, Z > 8 ? 9 : 17), h = rng.Int(2, Z > 8 ? 7 : 11);
+        const int w = rng.Int(3, Z > 24 ? 5 : Z > 8 ? 9 : 17), h = rng.Int(2, Z > 24 ? 3 : Z > 8 ? 7 : 11);
         const int W0 = (int)OvR1Size(Z, w), H0 = (int)OvR1Size(Z, h);
         // R0 anywhere in R1, also against its right and bottom edges (view offsets > 0).
         const int dx = t % 3 == 0 ? W0 - w : rng.Int(0, W0 - w), dy = t % 4 == 0 ? H0 - h : rng.Int(0, H0 - h);
@@ -959,7 +996,7 @@ void TestPyramid() {
         CHECK(ok, "pyramid %gx %dx%d: hold differs from the area average", Z, w, h);
         runs++;
     }
-    CHECK(runs == 78, "pyramid runs");
+    CHECK(runs == 6 * nz, "pyramid runs");
     // Unusable layouts are refused.
     OvLayout bad;
     uint32_t* none[kOvMaxLevels] = {};
@@ -1033,9 +1070,11 @@ void CheckRowsHavePasses(const OvPath& op, const char* name) {
 
 // The zooms the plan may give a stop: the largest the image allows, then kOvZoomBackoff times
 // smaller each time, then kOvMinZoom.
+int bisected = 0;  // stops CheckSchedule saw above the x0.85 fallback's zoom
+
 std::vector<double> ZoomList(double maxZoom, int vw, int vh, int W, int H) {
     std::vector<double> zl;
-    const double z0 = OvZoomForImage(maxZoom, vw, vh, W, H);
+    const double z0 = OvZoomForImage(maxZoom, vw, vh, (std::min)(W, kOvMaxStripWidth), H);
     for (double z = z0; z0 >= kOvMinZoom && (int)zl.size() < kOvMaxZoomTries; z *= kOvZoomBackoff) {
         if (z <= kOvMinZoom) {
             zl.push_back(kOvMinZoom);
@@ -1044,6 +1083,51 @@ std::vector<double> ZoomList(double maxZoom, int vw, int vh, int W, int H) {
         zl.push_back(z);
     }
     return zl;
+}
+
+// The spots BuildOverviewSchedule tries for a stop's block (its pass, OvStopFraction, then
+// neighbours len / 8 apart), and whether any of them takes zoom Z within the limits, framed as
+// the plan frames it (the band of rows after prevRow, the previous stop's row).
+struct BlockSpots {
+    int spots[1 + kOvMaxNeighbours];
+    int n = 0, top = 0, bottom = 0;
+};
+
+BlockSpots SpotsOf(const OvPath& op, const OvStop& st, int prevRow, int vw, int vh) {
+    BlockSpots b;
+    const OvRow& row = op.rows[(size_t)st.row];
+    const int len = row.xb - row.xa, margin = (std::min)(vw, len / 4);
+    const int lo = row.xa + margin, hi = row.xb - margin;
+    const int pref = (std::min)(hi, (std::max)(lo, row.xa + (int)std::floor(OvStopFraction(st.block) * len + 0.5)));
+    b.spots[b.n++] = pref;
+    const int step = (std::max)(1, len / 8);
+    for (int j = 1; j <= 8 && b.n < 1 + kOvMaxNeighbours; j++)
+        for (int sgn = 1; sgn >= -1 && b.n < 1 + kOvMaxNeighbours; sgn -= 2)
+            if (pref + sgn * j * step >= lo && pref + sgn * j * step <= hi) b.spots[b.n++] = pref + sgn * j * step;
+    b.top = INT_MAX;
+    b.bottom = INT_MIN;
+    for (int i = prevRow + 1; i <= st.row; i++) {
+        b.top = (std::min)(b.top, op.rows[(size_t)i].y);
+        b.bottom = (std::max)(b.bottom, op.rows[(size_t)i].y);
+    }
+    b.bottom += vh;
+    return b;
+}
+
+bool BlockTakes(const OvValidity& v, const BlockSpots& b, int y0, int vw, int vh, double Z, size_t maxBytes, int maxDim) {
+    if (!(Z >= kOvMinZoom && Z <= kOvMaxZoom)) return false;
+    const int prefY = (int)std::floor(((double)b.top + b.bottom - Z * vh) / 2);
+    for (int i = 0; i < b.n; i++) {
+        OvStop st;
+        st.x0 = b.spots[i];
+        st.y0 = y0;
+        st.zoom = Z;
+        if (!OvFitR1(v, st.x0, y0, vw, vh, Z, st.x0 - (int)std::floor((Z * vw - vw) / 2), prefY, &st.x1, &st.y1)) continue;
+        if (!OvViewOffset(&st, vw, vh)) continue;
+        const OvLayout L = LayoutFor(st, vw, vh);
+        if (OvLayoutBytes(L) <= maxBytes && OvLayoutMaxDim(L) <= maxDim) return true;
+    }
+    return false;
 }
 
 std::vector<OvStop> CheckSchedule(const OvPath& op, const Synth* s, bool skip, int W, int H, int vw, int vh, int every,
@@ -1074,7 +1158,7 @@ std::vector<OvStop> CheckSchedule(const OvPath& op, const Synth* s, bool skip, i
     const int nRows = (int)op.rows.size();
     const int ev = every < 1 ? 1 : every > nRows ? nRows : every;
     double prevDist = -1;
-    int prevBlock = -1;
+    int prevBlock = -1, prevRow = -1;
     for (const OvStop& st : stops) {
         int x = 0, y = 0;
         op.AtPixel(st.dist, &x, &y);
@@ -1094,7 +1178,28 @@ std::vector<OvStop> CheckSchedule(const OvPath& op, const Synth* s, bool skip, i
               "%s: pass not a straight row", name);
         CHECK(st.row >= 0 && st.row < nRows && op.rows[(size_t)st.row].y == st.y0, "%s: row index", name);
         CHECK(st.row == (st.block + 1) * ev - 1, "%s: stop not on its block's last pass", name);
-        CHECK(std::find(zl.begin(), zl.end(), st.zoom) != zl.end(), "%s: zoom %g not one of the fallbacks", name, st.zoom);
+        // The zoom: at least what the x0.85 fallback alone gives this block (the first zoom on
+        // the list that one of its spots takes), below the list zoom before that (which none
+        // takes), and within the bisection's final gap of the largest the block takes.
+        {
+            const BlockSpots b = SpotsOf(op, st, prevRow, vw, vh);
+            bool mine = false;
+            for (int i = 0; i < b.n; i++) mine = mine || b.spots[i] == st.x0;
+            CHECK(mine, "%s: stop at x %d, not one of its block's spots", name, st.x0);
+            size_t zi = 0;
+            while (zi < zl.size() && !BlockTakes(v, b, st.y0, vw, vh, zl[zi], maxBytes, maxDim)) zi++;
+            CHECK(zi < zl.size(), "%s: the fallback finds no zoom for a placed stop", name);
+            if (zi < zl.size()) {
+                const double zx = zl[zi], zFail = zi > 0 ? zl[zi - 1] : zx;
+                double gap = zFail - zx;
+                for (int k = 0; k < kOvZoomBisectRounds && gap >= kOvZoomBisectGap; k++) gap /= 2;
+                CHECK(st.zoom >= zx && (st.zoom == zx || st.zoom < zFail), "%s: zoom %g, fallback %g (before it %g)", name,
+                      st.zoom, zx, zFail);
+                CHECK(zi == 0 || !BlockTakes(v, b, st.y0, vw, vh, st.zoom + gap * 1.001, maxBytes, maxDim),
+                      "%s: zoom %g, but %g also fits (fallback %g, before it %g)", name, st.zoom, st.zoom + gap * 1.001, zx, zFail);
+                bisected += st.zoom > zx;
+            }
+        }
         CHECK(st.zoom <= maxZoom && st.zoom >= kOvMinZoom && st.zoom <= kOvMaxZoom, "%s: zoom %g out of range", name, st.zoom);
         const double Z = st.zoom;
         const int W1 = (int)OvR1Size(Z, vw), H1 = (int)OvR1Size(Z, vh);
@@ -1109,6 +1214,7 @@ std::vector<OvStop> CheckSchedule(const OvPath& op, const Synth* s, bool skip, i
         CHECK(st.dist > prevDist && st.block > prevBlock, "%s: stops out of order", name);
         prevDist = st.dist;
         prevBlock = st.block;
+        prevRow = st.row;
     }
     return stops;
 }
@@ -1168,6 +1274,12 @@ void TestPathsAndSchedules() {
         cases.push_back(c);
     }
     {
+        Case c{"tiny view", {}, true, 64, 36};  // room for 64x at the middle only (R1 4096x2304)
+        c.s.Init(4400, 2600, 32, 0);
+        c.s.FillRotRect(2200, 1300, 2150, 1270, 2);
+        cases.push_back(c);
+    }
+    {
         Case c{"slim", {}, false, 320, 180};  // 1.75 views wide: stops at 1.75x at most
         c.s.Init(560, 2000, 32, 255);
         cases.push_back(c);
@@ -1192,7 +1304,7 @@ void TestPathsAndSchedules() {
         const Synth* sp = c.useMap ? &c.s : nullptr;
         int total = 0;
         for (int every : {1, 2, 4, 64})
-            for (double mz : {1.5, 2.0, 3.0, 4.0, 5.5, 8.0, 12.0, 16.0}) {
+            for (double mz : {1.5, 2.0, 3.0, 4.0, 5.5, 8.0, 12.0, 16.0, 20.0, 32.0, 64.0}) {
                 char name[96];
                 snprintf(name, sizeof name, "%s every=%d zoom=%g", c.name, every, mz);
                 const auto stops = CheckSchedule(op, sp, c.useMap, c.s.W, c.s.H, c.vw, c.vh, every, mz, kOvStageBudget,
@@ -1204,6 +1316,8 @@ void TestPathsAndSchedules() {
                     CHECK((int)stops.size() == nb, "%s: %zu stops for %d blocks", name, stops.size(), nb);
                     CHECK(MaxZoomOf(stops) == OvZoomForImage(mz, c.vw, c.vh, c.s.W, c.s.H), "%s: zoom not reached", name);
                 }
+                if (std::strcmp(c.name, "tiny view") == 0 && every <= 4)
+                    CHECK(MaxZoomOf(stops) == mz, "%s: zoom %g not reached (%g)", name, mz, MaxZoomOf(stops));
                 if (std::strcmp(c.name, "slim") == 0)
                     CHECK(MaxZoomOf(stops) <= 1.75 && (mz < 1.75 || stops.empty() || MaxZoomOf(stops) == 1.75), "%s: zoom %g",
                           name, MaxZoomOf(stops));
@@ -1224,7 +1338,17 @@ void TestPathsAndSchedules() {
             const auto lim = CheckSchedule(op, sp, c.useMap, c.s.W, c.s.H, c.vw, c.vh, 1, 8, kOvStageBudget, 2 * c.vw + 3, c.name);
             for (const auto& st : lim) CHECK(OvLayoutMaxDim(LayoutFor(st, c.vw, c.vh)) <= 2 * c.vw + 3, "%s: dim", c.name);
         }
+        // A budget that only 7.3x meets: the x0.85 steps from the image's limit pass it (on
+        // "all valid", 9.37x, 7.96x, then 6.77x fits) and the bisection climbs back to it.
+        if (std::strcmp(c.name, "all valid") == 0) {
+            const size_t budget = OvLayoutBytes(LayoutFor(StopAt(7.3, 900, 500, c.vw, c.vh), c.vw, c.vh));
+            const auto near = CheckSchedule(op, sp, false, c.s.W, c.s.H, c.vw, c.vh, 1, 16, budget, kOvMaxTextureDim, c.name);
+            CHECK(!near.empty() && MaxZoomOf(near) < 7.96, "%s: budget 7.3x: %zu stops", c.name, near.size());
+            for (const auto& st : near) CHECK(st.zoom >= 7.22 && st.zoom < 7.96, "%s: budget 7.3x: zoom %g", c.name, st.zoom);
+        }
     }
+    CHECK(bisected > 0, "no stop got a zoom above the x0.85 fallback's");
+    printf("  stops above the x0.85 fallback's zoom: %d\n", bisected);
 
     // A hand-built path: a row shown back and forth (a connector along the whole row next to
     // its pass) and a row running against the serpentine's usual direction still get one valid
@@ -1260,7 +1384,8 @@ void TestRealSize() {
         double deg;
         int vw, vh;
     };
-    const R rs[] = {{30237, 19976, 3.5, 2560, 1440}, {55320, 57844, -2.0, 2560, 1440}, {55320, 57844, -2.0, 7680, 1440}};
+    const R rs[] = {{30237, 19976, 3.5, 2560, 1440}, {55320, 57844, -2.0, 2560, 1440}, {55320, 57844, -2.0, 7680, 1440},
+                    {55320, 57844, -2.0, 1280, 720}};
     for (const R& r : rs) {
         Synth s;
         s.Init(r.W, r.H, 32, 0);
@@ -1272,7 +1397,8 @@ void TestRealSize() {
         pp.Build(s.Plan(r.vw, r.vh));
         const double tPlan = Ms(t0);
         const OvPath op = FromPan(pp);
-        for (double mz : {4.0, 5.5, 8.0, 16.0}) {
+        double zMaxBefore = 0;
+        for (double mz : {4.0, 5.5, 8.0, 16.0, 64.0}) {
             char name[64];
             snprintf(name, sizeof name, "%dx%d %dx%d zoom %g", r.W, r.H, r.vw, r.vh, mz);
             t0 = std::chrono::steady_clock::now();
@@ -1281,24 +1407,42 @@ void TestRealSize() {
             t0 = std::chrono::steady_clock::now();
             const auto stops = CheckSchedule(op, &s, true, r.W, r.H, r.vw, r.vh, 4, mz, kOvStageBudget, kOvMaxTextureDim, name);
             const double tSched = Ms(t0);
-            const double z0 = OvZoomForImage(mz, r.vw, r.vh, r.W, r.H);
+            const double z0 = OvZoomForImage(mz, r.vw, r.vh, (std::min)(r.W, kOvMaxStripWidth), r.H);
             int full = 0;
-            double zMin = 99, zMax = 0;
+            double zMin = 99, zMax = 0, strip = 0, read = 0;
             size_t bytes = 0;
             for (const auto& st : stops) {
                 full += st.zoom == z0;
                 zMin = (std::min)(zMin, st.zoom);
                 zMax = (std::max)(zMax, st.zoom);
                 bytes = (std::max)(bytes, OvLayoutBytes(LayoutFor(st, r.vw, r.vh)));
+                const int64_t W1 = OvR1Size(st.zoom, r.vw), H1 = OvR1Size(st.zoom, r.vh);
+                strip = (std::max)(strip, (double)W1 * (std::min)((int64_t)kOvStripRows, H1) * 3);
+                // Cache tiles R1 touches (as overview.cpp's OvStageReadBytes), 768 KiB each.
+                const int64_t tx = (st.x1 + W1 - 1) / 512 - st.x1 / 512 + 1, ty = (st.y1 + H1 - 1) / 512 - st.y1 / 512 + 1;
+                read = (std::max)(read, (double)(tx * ty) * 786432);
+                CHECK(W1 <= kOvMaxStripWidth, "%s: R1 %lld wide, over the strip limit", name, (long long)W1);
             }
-            printf("  %-34s passes %2zu  stops %2zu (%d at %.3gx; %.3g-%.3gx)  stage <= %3.0f MB  path %.0f ms, schedule %.0f ms "
-                   "(+checks %.0f ms)\n",
-                   name, op.rows.size(), stops.size(), full, z0, zMin, zMax, bytes / 1048576.0, tPlan, tPlanOnly, tSched);
+            printf("  %-34s passes %2zu  stops %2zu (%d at %.3gx; %.3g-%.3gx)  stage <= %3.0f MB, strip <= %3.0f MB, read <= %4.2f GB  "
+                   "path %.0f ms, schedule %.0f ms (+checks %.0f ms)\n",
+                   name, op.rows.size(), stops.size(), full, z0, zMin, zMax, bytes / 1048576.0, strip / 1048576.0,
+                   read / 1073741824.0, tPlan, tPlanOnly, tSched);
+            CHECK(bytes <= kOvStageBudget && strip <= kOvStripBudget, "%s: over budget", name);
             CHECK(!stops.empty(), "%s: no stops", name);
             for (const auto& st : stops) CheckLayout(st, r.vw, r.vh, name);
-            if (r.vw == 7680 && mz == 16) {  // 7.2x (the image's width) is over budget: 0.85 of it
-                CHECK(z0 == 55320.0 / 7680 && zMax <= z0 * kOvZoomBackoff, "%s: 16x on three monitors: %g", name, zMax);
+            if (r.vw == 7680 && mz >= 16) {  // 7.2x (the image's width) is over budget: 0.85 of it, and up
+                CHECK(z0 == 55320.0 / 7680 && zMax < z0 && zMax > z0 * kOvZoomBackoff, "%s: %gx on three monitors: %g", name, mz,
+                      zMax);
             }
+            // The plan starts from the image's own limit (21.6x on 2560x1440, 43.2x on 1280x720),
+            // which no stop reaches here (the tilted image's corners are blank), and a larger
+            // setting never ends up below a smaller one.
+            if (r.vw == 2560 && r.W == 55320 && mz == 64)
+                CHECK(z0 > 21.6 && z0 < 21.61 && zMax < z0, "%s: 64x on a 55320-wide image: %g of %g", name, zMax, z0);
+            if (r.vw == 1280 && mz == 64)
+                CHECK(std::fabs(z0 - 43.2) < 1e-9 && OvR1Size(z0, 1280) == 55296 && zMax < z0, "%s: 64x on 1280x720: %g of %g", name, zMax, z0);
+            CHECK(zMax >= zMaxBefore, "%s: largest zoom %g below the smaller setting's %g", name, zMax, zMaxBefore);
+            zMaxBefore = zMax;
         }
         // Worst case for the fit: nothing valid anywhere near (map all invalid but R0's own blocks).
         Synth e;
@@ -1308,7 +1452,7 @@ void TestRealSize() {
         OvValidity ve;
         ve.Build(e.Ov());
         int x1 = 0, y1 = 0;
-        const double zf = OvZoomForImage(16, r.vw, r.vh, r.W, r.H);
+        const double zf = OvZoomForImage(64, r.vw, r.vh, r.W, r.H);
         t0 = std::chrono::steady_clock::now();
         const bool ok = OvFitR1(ve, 400 * 32, 300 * 32, r.vw, r.vh, zf, 0, 0, &x1, &y1);
         printf("  %dx%d %dx%d failing %.3gx fit: %.2f ms\n", r.W, r.H, r.vw, r.vh, zf, Ms(t0));

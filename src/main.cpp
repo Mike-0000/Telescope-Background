@@ -1475,7 +1475,8 @@ void PrintHelp() {
         "  --settings                              open the settings window\n"
         "  --verify-screen [W H]                   check that the screen shows exact image pixels\n"
         "  --check-paths [W H]                     check that no planned position shows black margin\n"
-        "  --check-overviews [W H]                 check every planned overview's wide view against the margin\n\n"
+        "  --check-overviews [W H] [--zoom Z]      check every planned overview's wide view against the margin;\n"
+        "                                          --zoom stands in for overview_zoom (1.5-64), nothing is saved\n\n"
         "Settings: %s\n",
         WideToUtf8(ConfigPath()).c_str());
 }

@@ -30,6 +30,25 @@ struct Span {
     int lo, hi, b0, b1;
 };
 
+// Whether any placement in x runs a0..a1 times y runs c0..c1 is valid. Every one of them
+// touches the blocks the runs share (x: xs[a1].b0..xs[a0].b1, as both ends only grow from run
+// to run; y alike), so an invalid block there rules the whole range out with one query;
+// otherwise the longer side is halved. For a single run pair the shared blocks are all it
+// touches, so the answer is exact. A fit that fails because of invalid areas near R1's edges
+// (the usual way a large zoom fails) takes a few queries, not one per run pair.
+bool AnyFit(const std::vector<int>& bad, int mapW, const std::vector<Span>& xs, const std::vector<Span>& ys, int a0, int a1,
+            int c0, int c1) {
+    const int bx0 = xs[(size_t)a1].b0, bx1 = xs[(size_t)a0].b1, by0 = ys[(size_t)c1].b0, by1 = ys[(size_t)c0].b1;
+    if (bx0 <= bx1 && by0 <= by1 && BadIn(bad, mapW, bx0, by0, bx1, by1) != 0) return false;
+    if (a0 == a1 && c0 == c1) return true;
+    if (a1 - a0 >= c1 - c0) {
+        const int m = a0 + (a1 - a0) / 2;
+        return AnyFit(bad, mapW, xs, ys, a0, m, c0, c1) || AnyFit(bad, mapW, xs, ys, m + 1, a1, c0, c1);
+    }
+    const int m = c0 + (c1 - c0) / 2;
+    return AnyFit(bad, mapW, xs, ys, a0, a1, c0, m) || AnyFit(bad, mapW, xs, ys, a0, a1, m + 1, c1);
+}
+
 // Splits [lo, hi] (lo >= 0) into runs of constant touched-block range. Block indices are
 // clipped to nb - 1 like OvValidity::RectValid. About 2 * (hi - lo) / B + 2 runs.
 void Spans(int lo, int hi, int len, int B, int nb, std::vector<Span>* out) {
@@ -61,8 +80,8 @@ int SpanIndex(const std::vector<Span>& spans, int v) {
 // floor(L) - pad, 2 * view + 2 * pad texels, clipped to the extent. L is floored with 1e-6 to
 // spare: where R0 touches V's far edge, L is exactly d - view, which the fractional h can leave
 // a rounding error below (the near side has a texel of slack). For Z = 2^K, h = 0 and the
-// double quotient floors as the integer one did: its denominator is at most 15 * 8, so a
-// non-integer quotient is at least 1/120 from an integer.)
+// double quotient floors as the integer one did: its denominator is at most 63 * 32, so a
+// non-integer quotient is at least 1/2016 from an integer.)
 void LevelAxis(int d, double h, int view, double Z, int K, int k, int64_t extent, int* a, int* n) {
     if (k >= K - 1) {
         *a = 0;
@@ -248,8 +267,10 @@ double OvStopFraction(int g) {
 // rectangle is the clamp of (prefX, prefY), unique, so the answer is the best of those under
 // (distance², y1, x1). Runs are visited outward from the preferred origin, stopping once the
 // distance bound exceeds the best found: typically a handful of queries, worst case (nothing
-// fits) O(runsX * runsY), e.g. ~1120 x 630 at 8x on 2560x1440. Without a map the answer is the
-// clamped preferred origin, O(1).
+// fits) O(runsX * runsY), e.g. ~1120 x 630 at 8x on 2560x1440, ~3300 x 3500 at 21.6x on a
+// 55320x57844 image. So first AnyFit, by halving the runs, says whether anything fits; a
+// failing fit usually takes it a few queries. Without a map the answer is the clamped
+// preferred origin, O(1).
 bool OvFitR1(const OvValidity& v, int x0, int y0, int viewW, int viewH, double zoom, int prefX, int prefY,
              int* x1, int* y1) {
     *x1 = *y1 = 0;
@@ -271,6 +292,7 @@ bool OvFitR1(const OvValidity& v, int x0, int y0, int viewW, int viewH, double z
     Spans(xlo, xhi, (int)W1, v.block_, v.mapW_, &xs);
     Spans(ylo, yhi, (int)H1, v.block_, v.mapH_, &ys);
     const int nx = (int)xs.size(), ny = (int)ys.size();
+    if (nx == 0 || ny == 0 || !AnyFit(v.bad_, v.mapW_, xs, ys, 0, nx - 1, 0, ny - 1)) return false;
     const int ix0 = SpanIndex(xs, ClampInt(prefX, xlo, xhi)), iy0 = SpanIndex(ys, ClampInt(prefY, ylo, yhi));
     int64_t best = -1;
     int bestX = 0, bestY = 0;
@@ -324,7 +346,8 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
     // larger one anywhere), then smaller by kOvZoomBackoff each time, ending at kOvMinZoom.
     double zooms[kOvMaxZoomTries];
     int nZooms = 0;
-    const double z0 = OvZoomForImage(maxZoom, viewW, viewH, map.imageW, map.imageH);
+    // (An R1 wider than kOvMaxStripWidth would need a strip over kOvStripBudget to stage.)
+    const double z0 = OvZoomForImage(maxZoom, viewW, viewH, (std::min)(map.imageW, kOvMaxStripWidth), map.imageH);
     if (!(z0 >= kOvMinZoom)) return stops;
     for (double z = z0; nZooms < kOvMaxZoomTries; z *= kOvZoomBackoff) {
         if (z <= kOvMinZoom) {
@@ -394,14 +417,14 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
                 if (x >= lo && x <= hi) spots[nSpots++] = x;
             }
 
-        bool placed = false;
-        for (int zi = 0; zi < nZooms && !placed; zi++) {
-            const double Z = zooms[zi];
+        // This block's stop at zoom Z: the first spot whose R1 fits, within the limits.
+        // 1 = placed in *out, 0 = no spot fits, -1 = cancelled.
+        auto place = [&](double Z, OvStop* out) {
             // The exact rect centred on the band vertically and on R0 horizontally (for Z = 2^K
             // the halves are exact, so these are the origins the integer form gave).
             const int prefY = (int)std::floor(((double)top + bottom - Z * viewH) / 2);
-            for (int si = 0; si < nSpots && !placed; si++) {
-                if (giveUp()) return {};
+            for (int si = 0; si < nSpots; si++) {
+                if (giveUp()) return -1;
                 const int x0 = spots[si];
                 const int prefX = x0 - (int)std::floor((Z * viewW - viewW) / 2);
                 int x1 = 0, y1 = 0;
@@ -420,11 +443,33 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
                 if (!OvViewOffset(&st, viewW, viewH)) continue;  // (cannot fail: R1 holds R0)
                 const OvLayout lay = LayoutFor(st, viewW, viewH);
                 if (OvLayoutBytes(lay) > maxBytes || OvLayoutMaxDim(lay) > maxTextureDim) continue;
-                stops.push_back(st);
-                placed = true;
+                *out = st;
+                return 1;
+            }
+            return 0;
+        };
+        OvStop best;
+        int zi = 0, got = 0;
+        for (; zi < nZooms; zi++)
+            if ((got = place(zooms[zi], &best)) != 0) break;
+        if (got < 0) return {};
+        if (!got) continue;
+        // Closer to the largest zoom that fits: halve the gap up to the last zoom that did not.
+        double zFits = zooms[zi], zFails = zi > 0 ? zooms[zi - 1] : zFits;
+        for (int round = 0; round < kOvZoomBisectRounds && zFails - zFits >= kOvZoomBisectGap; round++) {
+            const double mid = (zFits + zFails) / 2;
+            OvStop st;
+            const int fit = place(mid, &st);
+            if (fit < 0) return {};
+            if (fit) {
+                zFits = mid;
+                best = st;
+            } else {
+                zFails = mid;
             }
         }
-        if (placed) prevStopRow = r;
+        stops.push_back(best);
+        prevStopRow = r;
     }
     return stops;
 }

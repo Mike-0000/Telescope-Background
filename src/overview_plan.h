@@ -18,18 +18,23 @@
 
 // ---------------------------------------------------------------------------------------
 // Code constants (not settings).
-constexpr int kOvMaxK = 4;                   // zoom 16 = 2^4
+constexpr int kOvMaxK = 6;                   // zoom 64 = 2^6
 constexpr int kOvMaxLevels = kOvMaxK + 1;    // pyramid levels 0..K
 constexpr double kOvMinZoom = 1.5;           // overview zooms: Config::overviewZoom's range
-constexpr double kOvMaxZoom = 16;            //   (2^kOvMaxK)
+constexpr double kOvMaxZoom = 64;            //   (2^kOvMaxK)
 constexpr double kOvZoomBackoff = 0.85;      // each fallback zoom is the last one times this
-constexpr int kOvMaxZoomTries = 16;          // zooms tried per stop, at most (16 down to 1.5)
+constexpr int kOvMaxZoomTries = 25;          // zooms tried per stop, at most (64 down to 1.5: 24 + 1.5)
+constexpr int kOvZoomBisectRounds = 5;       // then up to this many halvings between the first zoom
+constexpr double kOvZoomBisectGap = 0.1;     //   that fits and the last that did not, down to this gap
 constexpr int kOvLevelPad = 2;               // texels kept around each partial level's footprint
 constexpr int kOvMaxNeighbours = 5;          // other spots tried on the stop's row for full depth
 constexpr double kOvPhiBase = 0.14;          // stop position on its row: phi = base + range *
 constexpr double kOvPhiRange = 0.72;         //   frac(0.5 + step * g) for block g
 constexpr double kOvPhiStep = 0.618034;
 constexpr size_t kOvStageBudget = (size_t)512 << 20;  // staged pixel bytes per stop, at most
+constexpr int kOvStripRows = 512;            // the stage job reads R1 a row of cache tiles (TILE) at a time
+constexpr size_t kOvStripBudget = (size_t)256 << 20;  // into an R1-wide RGB strip of this many bytes, at most:
+constexpr int kOvMaxStripWidth = (int)(kOvStripBudget / (3 * kOvStripRows));  // R1 at most 174762 px wide
 constexpr int kOvMaxTextureDim = 16384;      // D3D11 FL11 texture limit (FL10: 8192)
 
 // ---------------------------------------------------------------------------------------
@@ -144,12 +149,17 @@ bool OvFitR1(const OvValidity& v, int x0, int y0, int viewW, int viewH, double z
 // everyPasses (an image with fewer passes uses its own pass count as one block); every
 // complete block gets one stop on its last pass at OvStopFraction(g), framed as the design
 // says (vertically centred on the band of rows since the previous stop, horizontally on the
-// stop). Zooms tried, in order: Z0 = OvZoomForImage(maxZoom) (maxZoom clamped to kOvMaxZoom),
-// then Z0 * kOvZoomBackoff^n while above kOvMinZoom, then kOvMinZoom (at most
-// kOvMaxZoomTries); at each, the stop's spot and up to kOvMaxNeighbours other spots on the
-// row, taking the first whose R1 fits, whose LayoutFor bytes are <= maxBytes and whose largest
-// level fits maxTextureDim. Blocks where not even kOvMinZoom fits get no stop; images too
-// small for kOvMinZoom (or maxZoom below it) get none at all.
+// stop). Zooms tried, in order: Z0 = OvZoomForImage(maxZoom) (maxZoom clamped to kOvMaxZoom;
+// the image's width taken as at most kOvMaxStripWidth), then Z0 * kOvZoomBackoff^n while above
+// kOvMinZoom, then kOvMinZoom (at most kOvMaxZoomTries); at each, the stop's spot and up to
+// kOvMaxNeighbours other spots on the row, taking the first whose R1 fits, whose LayoutFor
+// bytes are <= maxBytes and whose largest level fits maxTextureDim. When the first zoom that
+// fits is not Z0, the gap up to the zoom before it (which did not fit) is then halved up to
+// kOvZoomBisectRounds times, while it is at least kOvZoomBisectGap, trying each midpoint the
+// same way and keeping the largest that fits: the stop gets at least the first zoom that fit,
+// within the final gap of the largest that fits (fitting only grows easier as the zoom
+// shrinks). Blocks where not even kOvMinZoom fits get no stop; images too small for
+// kOvMinZoom (or maxZoom below it) get none at all.
 // Stops are returned in path order. cancelled (optional) is polled before every block and
 // every fit attempt; once it returns true the plan gives up and returns no stops.
 std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, int viewW, int viewH,

@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <string>
 
 #include "cache.h"
@@ -519,20 +520,48 @@ OvPath OvPathFrom(const PanPath& path) {
 // --check-overviews [W H]
 
 int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& sources) {
-    const Config cfg = LoadConfig();
+    Config cfg = LoadConfig();
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (argc >= 4) {
-        vw = _wtoi(argv[2]);
-        vh = _wtoi(argv[3]);
+    // [W H] [--zoom Z]: --zoom stands in for config.ini's overview_zoom (nothing is written).
+    int sizes = 0;
+    bool zoomGiven = false;
+    for (int i = 2; i < argc; i++) {
+        const std::wstring a = argv[i];
+        if (a == L"--zoom") {
+            std::wstring z = i + 1 < argc ? argv[++i] : L"";
+            for (wchar_t& ch : z)
+                if (ch == L',') {  // a decimal comma, as config.ini accepts
+                    ch = L'.';
+                    break;
+                }
+            wchar_t* end = nullptr;
+            const double v = z.empty() ? 0 : wcstod(z.c_str(), &end);
+            if (z.empty() || *end != 0 || !(v >= kOvMinZoom && v <= kOvMaxZoom)) {
+                printf("--zoom needs a zoom from %g to %g, not \"%ls\"\n", kOvMinZoom, kOvMaxZoom, z.c_str());
+                return 1;
+            }
+            cfg.overviewZoom = v;
+            zoomGiven = true;
+        } else if (sizes < 2) {
+            (sizes++ == 0 ? vw : vh) = _wtoi(a.c_str());
+        } else {
+            printf("Unexpected argument \"%ls\" (usage: --check-overviews [W H] [--zoom Z])\n", a.c_str());
+            return 1;
+        }
+    }
+    if (sizes == 1) {
+        printf("Give both the view's width and height (usage: --check-overviews [W H] [--zoom Z])\n");
+        return 1;
     }
     if (vw <= 0 || vh <= 0) {
         printf("Bad view size %dx%d\n", vw, vh);
         return 1;
     }
     const double hz = DisplayRefreshHz();
-    printf("View %dx%d at %.2f Hz; overview=%d, every %d passes, zoom %gx, zoom %.1f s, hold %.1f s%s\n", vw, vh, hz,
-           cfg.overview ? 1 : 0, cfg.overviewEveryPasses, cfg.overviewZoom, cfg.overviewZoomSeconds,
-           cfg.overviewHoldSeconds, cfg.overview ? "" : " (off in config.ini: checking the plan anyway)");
+    printf("View %dx%d at %.2f Hz; overview=%d, every %d passes, zoom %gx%s, zoom %.1f s, hold %.1f s%s\n", vw, vh, hz,
+           cfg.overview ? 1 : 0, cfg.overviewEveryPasses, cfg.overviewZoom, zoomGiven ? " (--zoom)" : "",
+           cfg.overviewZoomSeconds, cfg.overviewHoldSeconds,
+           cfg.overview ? "" : " (off in config.ini: checking the plan anyway)");
     int failures = 0;
     for (const auto& src : sources) {
         const std::string name = WideToUtf8(FileNameOf(src));
@@ -567,8 +596,9 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
         m.imageW = (int)c.Width();
         m.imageH = (int)c.Height();
         m.skipEmpty = cfg.skipEmpty;
-        const std::vector<OvStop> stops = BuildOverviewSchedule(OvPathFrom(path), m, vw, vh, cfg.overviewEveryPasses,
-                                                                cfg.overviewZoom, kOvStageBudget, kOvMaxTextureDim);
+        const OvPath op = OvPathFrom(path);
+        const std::vector<OvStop> stops =
+            BuildOverviewSchedule(op, m, vw, vh, cfg.overviewEveryPasses, cfg.overviewZoom, kOvStageBudget, kOvMaxTextureDim);
 
         // Brake / launch at this image's cruise speed (as Overview::TickIdle computes them).
         const Cadence cad = ChooseCadence(hz, t.speed, t.atLeast);
@@ -580,7 +610,7 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
         const int W = (int)c.Width(), H = (int)c.Height(), B = (int)MAP_BLOCK;
         const int mw = (int)c.MapW(), mh = (int)c.MapH();
         const bool useMap = cfg.skipEmpty && !c.Map().empty() && mw > 0 && mh > 0;
-        int bad = 0, atSetting = 0, playable = 0, prevBlock = -1;
+        int bad = 0, atSetting = 0, playable = 0, prevBlock = -1, largest = -1;
         double prevDist = -1, zMin = 0, zMax = 0, leadMax = 0;
         size_t maxBytes = 0;
         for (size_t i = 0; i < stops.size(); i++) {
@@ -592,6 +622,7 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
             const long long W1 = OvR1Size(Z, vw), H1 = OvR1Size(Z, vh);
             if (W1 < Z * vw || H1 < Z * vh) why += " R1-smaller-than-zoom";
             if (s.x1 < 0 || s.y1 < 0 || s.x1 + W1 > W || s.y1 + H1 > H) why += " R1-outside-image";
+            if (W1 > kOvMaxStripWidth) why += " strip-too-big";
             // R0 inside the zoomed-out view (x1 + hx, y1 + hy, Z*vw, Z*vh), which lies inside R1.
             const double vx = s.x1 + s.hx, vy = s.y1 + s.hy;
             if (!(s.hx >= 0 && s.hy >= 0 && s.hx + Z * vw <= W1 && s.hy + Z * vh <= H1)) why += " view-not-in-R1";
@@ -627,6 +658,7 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
             prevBlock = s.block;
             if (Z == (std::min)(cfg.overviewZoom, kOvMaxZoom)) atSetting++;
             zMin = i == 0 ? Z : (std::min)(zMin, Z);
+            if (i == 0 || Z > zMax) largest = (int)i;
             zMax = i == 0 ? Z : (std::max)(zMax, Z);
             leadMax = (std::max)(leadMax, OvStageLeadSeconds(s, vw, vh));
             if (s.dist - (rB + cad.step - 1) >= s.passStart && s.dist + rL < s.passEnd) playable++;  // as TickIdle
@@ -639,11 +671,74 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
         const int passes = (int)path.Rows().size();
         const int every = (std::max)(1, (std::min)(cfg.overviewEveryPasses, passes));
         const int blocks = passes > 0 ? passes / every : 0;
-        printf("%-34s %d passes, %d blocks: %zu overviews (%d at the setting, %d smaller; %.3g-%.3gx), %d blocks "
-               "without; brake/launch fit %d of %zu at %.1f px/s; largest stage %.0f MB, lead up to %.0f s; "
-               "%d failed checks\n",
-               name.c_str(), passes, blocks, stops.size(), atSetting, (int)stops.size() - atSetting, zMin, zMax,
-               blocks - (int)stops.size(), playable, stops.size(), cad.speed, maxBytes / 1048576.0, leadMax, bad);
+        // The largest zoom this image allows on this view (as the plan starts from it).
+        const double zImage = OvZoomForImage(kOvMaxZoom, vw, vh, (std::min)(W, kOvMaxStripWidth), H);
+        printf("%-34s %dx%d, allows up to %.3gx; %d passes, %d blocks: %zu overviews", name.c_str(), W, H, zImage, passes,
+               blocks, stops.size());
+        if (!stops.empty())
+            printf(" at %.3g-%.3gx (%d at the setting %gx), %d blocks without\n", zMin, zMax, atSetting,
+                   (std::min)(cfg.overviewZoom, kOvMaxZoom), blocks - (int)stops.size());
+        else
+            printf("\n");
+        if (largest >= 0) {
+            const OvStop& s = stops[(size_t)largest];
+            printf("  largest stop (%.3gx): reads %.2f GB before the overview, staging starts %.0f s ahead "
+                   "(up to %.0f s for any stop); largest stage %.0f MB; brake/launch fit %d of %zu at %.1f px/s; "
+                   "%d failed checks\n",
+                   s.zoom, OvStageReadBytes(s, vw, vh) / 1073741824.0, OvStageLeadSeconds(s, vw, vh), leadMax,
+                   maxBytes / 1048576.0, playable, stops.size(), cad.speed, bad);
+        }
+        // Why a block has no overview: its pass, whether the smallest zoom fits anywhere along
+        // it, and how far the valid area reaches around R0 at the block's preferred spot.
+        OvValidity val;
+        val.Build(m);
+        for (int g = 0, si = 0; g < blocks; g++) {
+            while (si < (int)stops.size() && stops[(size_t)si].block < g) si++;
+            if (si < (int)stops.size() && stops[(size_t)si].block == g) continue;
+            const int r = (g + 1) * every - 1;
+            if (r >= (int)op.rows.size()) continue;
+            const OvRow& row = op.rows[(size_t)r];
+            const int len = row.xb - row.xa, margin = (std::min)(vw, len / 4);
+            printf("  block %d without an overview: pass %d at y %d, x %d-%d", g + 1, r + 1, row.y, row.xa, row.xb);
+            if (margin < 1) {
+                printf(", too short for a stop\n");
+                continue;
+            }
+            const int x0 = (std::max)(row.xa + margin,
+                                      (std::min)(row.xb - margin, row.xa + (int)std::floor(OvStopFraction(g) * len + 0.5)));
+            int fitsFrom = -1, fitsTo = -1, fx = 0, fy = 0;
+            const int step = (std::max)(1, len / 512);
+            for (int x = row.xa; x <= row.xb; x += step)
+                if (OvFitR1(val, x, row.y, vw, vh, kOvMinZoom, x, row.y, &fx, &fy)) {
+                    if (fitsFrom < 0) fitsFrom = x;
+                    fitsTo = x;
+                }
+            if (fitsFrom < 0)
+                printf("; %gx fits nowhere along it", kOvMinZoom);
+            else
+                printf("; %gx fits only at x %d-%d, away from its stop spots (x %d-%d)", kOvMinZoom, fitsFrom, fitsTo,
+                       row.xa + margin, row.xb - margin);
+            // Valid reach around R0 at the preferred spot (each found by halving: validity
+            // only shrinks as a rect grows).
+            auto reach = [&](int most, const std::function<bool(int)>& ok) {
+                int lo = 0, hi = (std::max)(0, most);
+                if (!ok(0)) return -1;
+                while (lo < hi) {
+                    const int mid = lo + (hi - lo + 1) / 2;
+                    if (ok(mid)) lo = mid;
+                    else hi = mid - 1;
+                }
+                return lo;
+            };
+            const int up = reach(row.y, [&](int a) { return val.RectValid(x0, row.y - a, vw, vh + a); });
+            const int down = reach(H - row.y - vh, [&](int a) { return val.RectValid(x0, row.y, vw, vh + a); });
+            const int left = reach(x0, [&](int a) { return val.RectValid(x0 - a, row.y, vw + a, vh); });
+            const int right = reach(W - x0 - vw, [&](int a) { return val.RectValid(x0, row.y, vw + a, vh); });
+            printf("; at x %d the image's valid area reaches %d px above the view, %d below, %d left, %d right (%gx needs "
+                   "%lld more in height and %lld in width)\n",
+                   x0, up, down, left, right, kOvMinZoom, (long long)OvR1Size(kOvMinZoom, vh) - vh,
+                   (long long)OvR1Size(kOvMinZoom, vw) - vw);
+        }
         if (bad) failures++;
     }
     printf(failures ? "FAIL\n" : "PASS\n");

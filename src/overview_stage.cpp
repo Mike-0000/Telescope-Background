@@ -15,12 +15,12 @@
 // not moved on.
 //
 // Stage job memory, peak (all freed when the job ends, whatever the outcome):
-//   outputs        OvLayoutBytes(layout), <= params.maxBytes (about 133 MB at 4x on 2560x1440,
-//                  251 MB at 16x)
+//   outputs        OvLayoutBytes(layout), <= params.maxBytes (512 MiB): 127 MiB at 4x on
+//                  2560x1440, 239 MiB at 16x, 352 MiB at 64x; 88 MiB at 64x on 1280x720
 //   strip          W0 x min(512, H0) x 3 bytes of R1's RGB pixels, W0 = OvR1Size(Z, viewW)
-//                  (15.7 MB at 4x on a 2560-wide view, 63 MB at 16x; 201 MB at most: 16x on
-//                  an 8190-wide view, the widest whose partial levels fit a 16384 texture)
-//   rolling rows   2 linear rows per level, < 32 * W0 bytes (1.3 MB at 16x on 2560)
+//                  <= kOvMaxStripWidth, so at most kOvStripBudget (256 MiB): 15 MiB at 4x on a
+//                  2560-wide view, 60 MiB at 16x, 81 MiB for any R1 of a 55320-wide image
+//   rolling rows   2 linear rows per level, < 32 * W0 bytes (5.3 MiB at the widest strip)
 //   hold resample  (Z not a power of two) about 9 rows of viewW doubles (0.2 MB on 2560)
 //   tile buffer    TILE_BYTES (768 KB), kept until Shutdown
 // The schedule job holds only the path, the open CacheImage (its validity map) and the stops.
@@ -32,6 +32,8 @@
 #include <climits>
 #include <cstring>
 #include <new>
+
+static_assert(TILE == (uint32_t)kOvStripRows, "the plan's strip budget assumes TILE-row strips");
 
 namespace {
 
@@ -347,7 +349,7 @@ bool OverviewWorker::RunStage(uint64_t gen, int stopIndex) {
             bytes += (size_t)l.w * l.h * sizeof(uint32_t);
             maxDim = (std::max)(maxDim, (std::max)(l.w, l.h));
         }
-        if (valid && (bytes > params.maxBytes || maxDim > params.maxTextureDim)) {
+        if (valid && (bytes > params.maxBytes || maxDim > params.maxTextureDim || W0 > kOvMaxStripWidth)) {
             valid = false;
             why = L"over budget";
         }

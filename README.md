@@ -84,7 +84,7 @@ Command line, run against the running instance:
 | `--settings` | open the settings window |
 | `--verify-screen` | pause, capture the desktop, compare with the image pixels, resume |
 | `--check-paths [W H]` | plan every prepared image and check that no position shows margin or solid black |
-| `--check-overviews [W H]` | plan every prepared image's overviews and check each wide view against the margin |
+| `--check-overviews [W H] [--zoom Z]` | plan every prepared image's overviews and check each wide view against the margin; per image it prints the largest zoom the image allows, the zooms its stops got, the disk read and staging lead of the largest, and why any block has no overview. `--zoom` tries another `overview_zoom` without saving it |
 | `--prepare` | build missing caches now |
 | `--download-images [DIR]` | download the missing NASA images now (resumable) |
 | `--uninstall [--delete-data]` | remove; `--delete-data` also deletes the NASA images, prepared copies and settings |
@@ -101,8 +101,9 @@ four pages:
   cadence it gives on your display) and how much of each image to tour: every part, a fixed
   number of passes, or a time limit per image, met with fewer passes, by panning faster, or by
   moving on when the time is up. A panel shows how long one loop of all images takes.
-- **Overview**: whether to zoom out every few passes, how often, how far (1.5x to 16x), how
-  long each zoom and the hold take, and how long one overview lasts.
+- **Overview**: whether to zoom out every few passes, how often, how far (1.5x to 64x; a high
+  value pulls back as far as each image allows), how long each zoom and the hold take, and how
+  long one overview lasts.
 - **Images**: every image with its size, passes, share shown, speed and tour time for your
   screen, recalculated as you change settings. Untick images to leave them out. Order (by name or
   shuffle), random start point, crossfade length, minimum time per image, black margins.
@@ -133,7 +134,7 @@ applies when the wallpaper restarts.
 | `fade_seconds` | 3 | crossfade between images |
 | `overview` | 1 | every few passes, ease to a stop, zoom out to show the passes just toured, hold, then zoom back in to the same pixel and carry on (`0`: always pan at 1:1, exactly as before) |
 | `overview_every_passes` | 4 | passes between overviews (1-64) |
-| `overview_zoom` | 4 | how far to zoom out, 1.5 to 16 times; decimals are fine (`5.5` or `5,5`). Where that much does not fit (the image has no room there, or the wide view would pass the 512 MB staging limit, as at 16x on a single 4K screen, which falls back to about 13.6x, or on three 1440p screens), the overview zooms out as far as fits, down to 1.5x. Larger zooms read more of the image from disk before each overview: about 0.2 GB at 4x and 2.9 GB at 16x on a 2560x1440 screen, read in the background starting 20 s to about a minute ahead |
+| `overview_zoom` | 4 | how far to zoom out, 1.5 to 64 times; decimals are fine (`5.5` or `5,5`). Each overview zooms out as far as it can up to this, so a high value means "as far as each image allows": the image's size sets the limit (a 55320-pixel-wide image allows about 21.6x on a 2560x1440 screen; 64x needs an image 64 screens wide), and so does the 512 MB staging limit (16x on a single 4K screen falls back to about 13.6x; three 1440p screens side by side get at most about 6x), down to 1.5x. Larger zooms read much more of the image from disk before each overview: about 0.2 GB at 4x, 2.9 GB at 16x and 5 GB at 21.6x on a 2560x1440 screen, read in the background starting from 20 s to several minutes ahead; a stop too near to be read in time is skipped |
 | `overview_zoom_seconds` | 6 | seconds each zoom, out and back in, takes (1-60) |
 | `overview_hold_seconds` | 8 | seconds the zoomed-out view is held (0-600) |
 | `pause_when_locked` | 1 | hold the pan while locked or the display is off |
