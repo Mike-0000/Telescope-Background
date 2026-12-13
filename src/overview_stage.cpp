@@ -16,7 +16,8 @@
 //
 // Stage job memory, peak (all freed when the job ends, whatever the outcome):
 //   outputs        OvLayoutBytes(layout), <= params.maxBytes (512 MiB): 127 MiB at 4x on
-//                  2560x1440, 239 MiB at 16x, 352 MiB at 64x; 88 MiB at 64x on 1280x720
+//                  2560x1440, 239 MiB at 16x, 352 MiB at 64x; 88 MiB at 64x on 1280x720. A
+//                  whole-image stop: <= kOvWholeBudgetFactor * maxBytes (~370 MB on 2560x1440)
 //   strip          W0 x min(512, H0) x 3 bytes of R1's RGB pixels, W0 = OvR1Size(Z, viewW)
 //                  <= kOvMaxStripWidth, so at most kOvStripBudget (256 MiB): 15 MiB at 4x on a
 //                  2560-wide view, 60 MiB at 16x, 81 MiB for any R1 of a 55320-wide image
@@ -60,13 +61,38 @@ Outcome BuildPyramid(CacheImage& img, uint8_t* tileBuf, int W0, int H0, OvStaged
     }
     const int x1 = out->stop.x1, y1 = out->stop.y1;
     const int T = (int)TILE;
-    const int tx0 = x1 / T, tx1 = (x1 + W0 - 1) / T;
-    const int ty0 = y1 / T, ty1 = (y1 + H0 - 1) / T;
+    // Image pixels read: all of R1, or for a whole-image stop the part of R1 inside C (the rest
+    // of R1, possibly outside the image, is fed as black).
+    int64_t rx0 = x1, ry0 = y1, rx1 = (int64_t)x1 + W0, ry1 = (int64_t)y1 + H0;
+    if (out->stop.whole) {
+        rx0 = (std::max)(rx0, (int64_t)out->stop.cx);
+        ry0 = (std::max)(ry0, (int64_t)out->stop.cy);
+        rx1 = (std::min)(rx1, (int64_t)out->stop.cx + out->stop.cw);
+        ry1 = (std::min)(ry1, (int64_t)out->stop.cy + out->stop.ch);
+        if (rx0 < 0 || ry0 < 0 || rx1 <= rx0 || ry1 <= ry0) {
+            *why = L"bad content rect";
+            return Outcome::Failed;
+        }
+    }
+    const int cx0 = (int)rx0, cy0 = (int)ry0, cx1 = (int)rx1, cy1 = (int)ry1;
+    const int tx0 = cx0 / T, tx1 = (cx1 - 1) / T;
+    const int ty0 = cy0 / T, ty1 = (cy1 - 1) / T;
 
-    std::vector<uint8_t> strip((size_t)W0 * (std::min)(T, H0) * 3);
+    // Columns outside [cx0, cx1) are never written: they stay black.
+    std::vector<uint8_t> strip((size_t)W0 * (std::min)(T, H0) * 3, 0);
+    std::vector<uint8_t> black;
+    auto blackRows = [&](int n) {
+        if (n > 0 && black.empty()) black.assign((size_t)W0 * 3, 0);
+        for (int i = 0; i < n; i++) {
+            if ((i & 15) == 15 && cancelled()) return false;
+            pyr.Row(black.data());
+        }
+        return true;
+    };
+    if (!blackRows(cy0 - y1)) return Outcome::Cancelled;  // R1 rows above C
     for (int ty = ty0; ty <= ty1; ty++) {
-        // Image rows [iy0, iy1) of R1 lie in this tile row.
-        const int iy0 = (std::max)(y1, ty * T), iy1 = (std::min)(y1 + H0, (ty + 1) * T);
+        // Image rows [iy0, iy1) of R1 (and C) lie in this tile row.
+        const int iy0 = (std::max)(cy0, ty * T), iy1 = (std::min)(cy1, (ty + 1) * T);
         for (int tx = tx0; tx <= tx1; tx++) {
             if (cancelled()) return Outcome::Cancelled;
             if (!img.ReadTile((uint32_t)tx, (uint32_t)ty, tileBuf)) {
@@ -76,7 +102,7 @@ Outcome BuildPyramid(CacheImage& img, uint8_t* tileBuf, int W0, int H0, OvStaged
                 *why = msg;
                 return Outcome::Failed;
             }
-            const int ix0 = (std::max)(x1, tx * T), ix1 = (std::min)(x1 + W0, (tx + 1) * T);
+            const int ix0 = (std::max)(cx0, tx * T), ix1 = (std::min)(cx1, (tx + 1) * T);
             const size_t n = (size_t)(ix1 - ix0) * 3;
             for (int iy = iy0; iy < iy1; iy++)
                 memcpy(&strip[((size_t)(iy - iy0) * W0 + (ix0 - x1)) * 3],
@@ -89,6 +115,7 @@ Outcome BuildPyramid(CacheImage& img, uint8_t* tileBuf, int W0, int H0, OvStaged
             pyr.Row(&strip[(size_t)(iy - iy0) * W0 * 3]);
         }
     }
+    if (!blackRows((int)((int64_t)y1 + H0 - cy1))) return Outcome::Cancelled;  // R1 rows below C
     if (!pyr.Done()) {
         *why = L"pyramid incomplete";
         return Outcome::Failed;
@@ -295,10 +322,12 @@ bool OverviewWorker::RunSchedule(uint64_t gen) {
             // A newer plan or shutdown stops the job between blocks and fit attempts (Cancel
             // does not: the schedule survives it).
             stops = BuildOverviewSchedule(path, m, params.viewW, params.viewH, params.everyPasses, params.maxZoom,
-                                          params.maxBytes, params.maxTextureDim, [this, gen] {
+                                          params.maxBytes, params.maxTextureDim,
+                                          [this, gen] {
                                               std::lock_guard<std::mutex> lock(mu_);
                                               return quit_ || gen != gen_;
-                                          });
+                                          },
+                                          params.wholeEvery);
         }
     } catch (...) {  // out of memory: no overviews for this plan
         Log(L"Overview: planning failed (out of memory)");
@@ -337,9 +366,15 @@ bool OverviewWorker::RunStage(uint64_t gen, int stopIndex) {
         const int64_t W0l = valid ? OvR1Size(stop.zoom, viewW) : 0, H0l = valid ? OvR1Size(stop.zoom, viewH) : 0;
         valid = valid && W0l > 0 && H0l > 0 && W0l <= INT_MAX && H0l <= INT_MAX;
         const int W0 = valid ? (int)W0l : 0, H0 = valid ? (int)H0l : 0;
-        if (valid)  // R1 inside the image
+        if (valid && !stop.whole)  // R1 inside the image
             valid = stop.x1 >= 0 && stop.y1 >= 0 && (int64_t)stop.x1 + W0 <= (int64_t)image_->Width() &&
                     (int64_t)stop.y1 + H0 <= (int64_t)image_->Height();
+        if (valid && stop.whole)  // C inside the image, R0 inside C (C may reach past R1: only C ∩ R1 is read)
+            valid = stop.cx >= 0 && stop.cy >= 0 && stop.cw > 0 && stop.ch > 0 &&
+                    (int64_t)stop.cx + stop.cw <= (int64_t)image_->Width() &&
+                    (int64_t)stop.cy + stop.ch <= (int64_t)image_->Height() && stop.x0 >= stop.cx &&
+                    stop.y0 >= stop.cy && (int64_t)stop.x0 + viewW <= (int64_t)stop.cx + stop.cw &&
+                    (int64_t)stop.y0 + viewH <= (int64_t)stop.cy + stop.ch;
         size_t bytes = 0;
         int maxDim = 0;
         for (int k = 0; valid && k <= K; k++) {
@@ -349,7 +384,8 @@ bool OverviewWorker::RunStage(uint64_t gen, int stopIndex) {
             bytes += (size_t)l.w * l.h * sizeof(uint32_t);
             maxDim = (std::max)(maxDim, (std::max)(l.w, l.h));
         }
-        if (valid && (bytes > params.maxBytes || maxDim > params.maxTextureDim || W0 > kOvMaxStripWidth)) {
+        const size_t budget = stop.whole ? kOvWholeBudgetFactor * params.maxBytes : params.maxBytes;
+        if (valid && (bytes > budget || maxDim > params.maxTextureDim || W0 > kOvMaxStripWidth)) {
             valid = false;
             why = L"over budget";
         }

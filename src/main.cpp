@@ -412,6 +412,7 @@ void App::ReloadConfig() {
     cfg_.overview = n.overview;
     cfg_.overviewEveryPasses = n.overviewEveryPasses;
     cfg_.overviewZoom = n.overviewZoom;
+    cfg_.overviewWholeEvery = n.overviewWholeEvery;
     cfg_.overviewZoomSeconds = n.overviewZoomSeconds;
     cfg_.overviewHoldSeconds = n.overviewHoldSeconds;
     cfg_.pauseWhenLocked = n.pauseWhenLocked;

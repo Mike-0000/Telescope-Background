@@ -41,6 +41,9 @@ struct Config {
     bool overview = true;            // key "overview"
     int overviewEveryPasses = 4;     // 1-64
     double overviewZoom = 4;         // how far to zoom out, 1.5-64 (any decimal; less where it does not fit)
+    // Every overviewWholeEvery-th overview shows the whole image instead: its largest rectangle
+    // free of the ragged black margins, fitted to the screen with black bars (0 = never, 1-64).
+    int overviewWholeEvery = 0;      // key "overview_whole_every"
     double overviewZoomSeconds = 6;  // each zoom, out and back in (1-60)
     double overviewHoldSeconds = 8;  // still of the wide view (0-600)
     bool pauseWhenLocked = true; // stop the pan while the session is locked or the display is off

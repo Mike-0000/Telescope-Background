@@ -44,7 +44,8 @@ double TourDistance(double dist, double tourStart, double L) {
 
 bool SameStop(const OvStop& a, const OvStop& b) {
     return a.dist == b.dist && a.x0 == b.x0 && a.y0 == b.y0 && a.zoom == b.zoom && a.x1 == b.x1 && a.y1 == b.y1 &&
-           a.hx == b.hx && a.hy == b.hy;
+           a.hx == b.hx && a.hy == b.hy && a.whole == b.whole && a.cx == b.cx && a.cy == b.cy && a.cw == b.cw &&
+           a.ch == b.ch;
 }
 
 }  // namespace
@@ -61,6 +62,7 @@ void Overview::Reset(const Config& cfg, const std::wstring& cachePath, const Pan
     lastTick_ = 0;
     pausedSince_ = -1;
     everyPasses_ = cfg.overviewEveryPasses;
+    wholeEvery_ = cfg.overviewWholeEvery;
     zoom_ = cfg.overviewZoom;
     zoomSeconds_ = cfg.overviewZoomSeconds;
     holdSeconds_ = cfg.overviewHoldSeconds;
@@ -87,6 +89,7 @@ void Overview::Reset(const Config& cfg, const std::wstring& cachePath, const Pan
     p.viewH = viewH;
     p.everyPasses = everyPasses_;
     p.maxZoom = zoom_;
+    p.wholeEvery = wholeEvery_;
     p.maxBytes = kOvStageBudget;
     p.maxTextureDim = maxTextureDim_;
     p.skipEmpty = cfg.skipEmpty;
@@ -494,9 +497,16 @@ const wchar_t* Overview::StatusName() const {
 
 double OvStageReadBytes(const OvStop& stop, int viewW, int viewH) {
     const int64_t W1 = OvR1Size(stop.zoom, viewW), H1 = OvR1Size(stop.zoom, viewH);
-    if (W1 <= 0 || H1 <= 0 || stop.x1 < 0 || stop.y1 < 0) return 0;
+    int64_t x0 = stop.x1, y0 = stop.y1, x1 = x0 + W1, y1 = y0 + H1;  // the image pixels read
+    if (stop.whole) {  // only R1 ∩ C
+        x0 = (std::max)(x0, (int64_t)stop.cx);
+        y0 = (std::max)(y0, (int64_t)stop.cy);
+        x1 = (std::min)(x1, (int64_t)stop.cx + stop.cw);
+        y1 = (std::min)(y1, (int64_t)stop.cy + stop.ch);
+    }
+    if (W1 <= 0 || H1 <= 0 || x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0) return 0;
     const int64_t T = TILE;
-    const int64_t nx = (stop.x1 + W1 - 1) / T - stop.x1 / T + 1, ny = (stop.y1 + H1 - 1) / T - stop.y1 / T + 1;
+    const int64_t nx = (x1 - 1) / T - x0 / T + 1, ny = (y1 - 1) / T - y0 / T + 1;
     return (double)nx * (double)ny * (double)TILE_BYTES;
 }
 
@@ -524,7 +534,7 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     // [W H] [--zoom Z]: --zoom stands in for config.ini's overview_zoom (nothing is written).
     int sizes = 0;
-    bool zoomGiven = false;
+    bool zoomGiven = false, wholeGiven = false;
     for (int i = 2; i < argc; i++) {
         const std::wstring a = argv[i];
         if (a == L"--zoom") {
@@ -542,15 +552,25 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
             }
             cfg.overviewZoom = v;
             zoomGiven = true;
+        } else if (a == L"--whole") {
+            const std::wstring n = i + 1 < argc ? argv[++i] : L"";
+            wchar_t* end = nullptr;
+            const long v = n.empty() ? -1 : wcstol(n.c_str(), &end, 10);
+            if (n.empty() || *end != 0 || v < 0 || v > 64) {
+                printf("--whole needs a number from 0 to 64, not \"%ls\"\n", n.c_str());
+                return 1;
+            }
+            cfg.overviewWholeEvery = (int)v;
+            wholeGiven = true;
         } else if (sizes < 2) {
             (sizes++ == 0 ? vw : vh) = _wtoi(a.c_str());
         } else {
-            printf("Unexpected argument \"%ls\" (usage: --check-overviews [W H] [--zoom Z])\n", a.c_str());
+            printf("Unexpected argument \"%ls\" (usage: --check-overviews [W H] [--zoom Z] [--whole N])\n", a.c_str());
             return 1;
         }
     }
     if (sizes == 1) {
-        printf("Give both the view's width and height (usage: --check-overviews [W H] [--zoom Z])\n");
+        printf("Give both the view's width and height (usage: --check-overviews [W H] [--zoom Z] [--whole N])\n");
         return 1;
     }
     if (vw <= 0 || vh <= 0) {
@@ -558,9 +578,10 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
         return 1;
     }
     const double hz = DisplayRefreshHz();
-    printf("View %dx%d at %.2f Hz; overview=%d, every %d passes, zoom %gx%s, zoom %.1f s, hold %.1f s%s\n", vw, vh, hz,
-           cfg.overview ? 1 : 0, cfg.overviewEveryPasses, cfg.overviewZoom, zoomGiven ? " (--zoom)" : "",
-           cfg.overviewZoomSeconds, cfg.overviewHoldSeconds,
+    printf("View %dx%d at %.2f Hz; overview=%d, every %d passes, zoom %gx%s, whole image every %d%s, zoom %.1f s, "
+           "hold %.1f s%s\n",
+           vw, vh, hz, cfg.overview ? 1 : 0, cfg.overviewEveryPasses, cfg.overviewZoom, zoomGiven ? " (--zoom)" : "",
+           cfg.overviewWholeEvery, wholeGiven ? " (--whole)" : "", cfg.overviewZoomSeconds, cfg.overviewHoldSeconds,
            cfg.overview ? "" : " (off in config.ini: checking the plan anyway)");
     int failures = 0;
     for (const auto& src : sources) {
@@ -598,7 +619,8 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
         m.skipEmpty = cfg.skipEmpty;
         const OvPath op = OvPathFrom(path);
         const std::vector<OvStop> stops =
-            BuildOverviewSchedule(op, m, vw, vh, cfg.overviewEveryPasses, cfg.overviewZoom, kOvStageBudget, kOvMaxTextureDim);
+            BuildOverviewSchedule(op, m, vw, vh, cfg.overviewEveryPasses, cfg.overviewZoom, kOvStageBudget, kOvMaxTextureDim,
+                                  {}, cfg.overviewWholeEvery);
 
         // Brake / launch at this image's cruise speed (as Overview::TickIdle computes them).
         const Cadence cad = ChooseCadence(hz, t.speed, t.atLeast);
@@ -610,7 +632,7 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
         const int W = (int)c.Width(), H = (int)c.Height(), B = (int)MAP_BLOCK;
         const int mw = (int)c.MapW(), mh = (int)c.MapH();
         const bool useMap = cfg.skipEmpty && !c.Map().empty() && mw > 0 && mh > 0;
-        int bad = 0, atSetting = 0, playable = 0, prevBlock = -1, largest = -1;
+        int bad = 0, atSetting = 0, playable = 0, prevBlock = -1, largest = -1, nWhole = 0, firstWhole = -1;
         double prevDist = -1, zMin = 0, zMax = 0, leadMax = 0;
         size_t maxBytes = 0;
         for (size_t i = 0; i < stops.size(); i++) {
@@ -618,10 +640,16 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
             std::string why;
             const double Z = s.zoom;
             if (!(Z >= kOvMinZoom && Z <= kOvMaxZoom)) why += " zoom";
-            if (Z > cfg.overviewZoom) why += " zoom>setting";
+            if (Z > cfg.overviewZoom && !s.whole) why += " zoom>setting";
             const long long W1 = OvR1Size(Z, vw), H1 = OvR1Size(Z, vh);
             if (W1 < Z * vw || H1 < Z * vh) why += " R1-smaller-than-zoom";
-            if (s.x1 < 0 || s.y1 < 0 || s.x1 + W1 > W || s.y1 + H1 > H) why += " R1-outside-image";
+            // A whole-image stop: C (not R1) lies in the image and on valid blocks, and holds R0.
+            const long long ax = s.whole ? s.cx : s.x1, ay = s.whole ? s.cy : s.y1;
+            const long long aw = s.whole ? s.cw : W1, ah = s.whole ? s.ch : H1;
+            if (ax < 0 || ay < 0 || aw <= 0 || ah <= 0 || ax + aw > W || ay + ah > H)
+                why += s.whole ? " C-outside-image" : " R1-outside-image";
+            if (s.whole && (s.x0 < s.cx || s.y0 < s.cy || s.x0 + vw > s.cx + s.cw || s.y0 + vh > s.cy + s.ch))
+                why += " R0-not-in-C";
             if (W1 > kOvMaxStripWidth) why += " strip-too-big";
             // R0 inside the zoomed-out view (x1 + hx, y1 + hy, Z*vw, Z*vh), which lies inside R1.
             const double vx = s.x1 + s.hx, vy = s.y1 + s.hy;
@@ -630,9 +658,9 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
             if (s.x0 < vx - e || s.y0 < vy - e || s.x0 + vw > vx + Z * vw + e || s.y0 + vh > vy + Z * vh + e)
                 why += " R0-not-in-view";
             if (useMap && why.empty()) {
-                const int bx0 = s.x1 / B, by0 = s.y1 / B;
-                const int bx1 = (std::min)((int)((s.x1 + W1 - 1) / B), mw - 1);
-                const int by1 = (std::min)((int)((s.y1 + H1 - 1) / B), mh - 1);
+                const int bx0 = (int)(ax / B), by0 = (int)(ay / B);
+                const int bx1 = (std::min)((int)((ax + aw - 1) / B), mw - 1);
+                const int by1 = (std::min)((int)((ay + ah - 1) / B), mh - 1);
                 long long invalid = 0;
                 for (int by = by0; by <= by1; by++)
                     for (int bx = bx0; bx <= bx1; bx++) invalid += c.Map()[(size_t)by * mw + bx] < 128;
@@ -652,14 +680,19 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
             if (s.dist <= prevDist || s.block <= prevBlock) why += " order";
             const OvLayout lay = LayoutFor(s, vw, vh);
             const size_t bytes = OvLayoutBytes(lay);
-            if (bytes > kOvStageBudget || OvLayoutMaxDim(lay) > kOvMaxTextureDim) why += " stage-too-big";
+            if (bytes > (s.whole ? kOvWholeBudgetFactor : 1) * kOvStageBudget || OvLayoutMaxDim(lay) > kOvMaxTextureDim)
+                why += " stage-too-big";
             maxBytes = (std::max)(maxBytes, bytes);
             prevDist = s.dist;
             prevBlock = s.block;
-            if (Z == (std::min)(cfg.overviewZoom, kOvMaxZoom)) atSetting++;
-            zMin = i == 0 ? Z : (std::min)(zMin, Z);
-            if (i == 0 || Z > zMax) largest = (int)i;
-            zMax = i == 0 ? Z : (std::max)(zMax, Z);
+            if (s.whole) {
+                if (nWhole++ == 0) firstWhole = (int)i;
+            } else {
+                if (Z == (std::min)(cfg.overviewZoom, kOvMaxZoom)) atSetting++;
+                zMin = largest < 0 ? Z : (std::min)(zMin, Z);
+                if (largest < 0 || Z > zMax) largest = (int)i;
+                zMax = (std::max)(zMax, Z);
+            }
             leadMax = (std::max)(leadMax, OvStageLeadSeconds(s, vw, vh));
             if (s.dist - (rB + cad.step - 1) >= s.passStart && s.dist + rL < s.passEnd) playable++;  // as TickIdle
             if (!why.empty()) {
@@ -675,11 +708,29 @@ int CheckOverviews(int argc, wchar_t** argv, const std::vector<std::wstring>& so
         const double zImage = OvZoomForImage(kOvMaxZoom, vw, vh, (std::min)(W, kOvMaxStripWidth), H);
         printf("%-34s %dx%d, allows up to %.3gx; %d passes, %d blocks: %zu overviews", name.c_str(), W, H, zImage, passes,
                blocks, stops.size());
-        if (!stops.empty())
-            printf(" at %.3g-%.3gx (%d at the setting %gx), %d blocks without\n", zMin, zMax, atSetting,
-                   (std::min)(cfg.overviewZoom, kOvMaxZoom), blocks - (int)stops.size());
-        else
-            printf("\n");
+        if (largest >= 0)
+            printf(", %d at %.3g-%.3gx (%d at the setting %gx)", (int)stops.size() - nWhole, zMin, zMax, atSetting,
+                   (std::min)(cfg.overviewZoom, kOvMaxZoom));
+        if (nWhole)
+            printf(", %d of the whole image", nWhole);
+        printf(", %d blocks without\n", blocks - (int)stops.size());
+        if (firstWhole >= 0) {
+            const OvStop& s = stops[(size_t)firstWhole];
+            printf("  whole image (%.3gx): %dx%d at (%d,%d), %.0f%% of the image, on screen %.0fx%.0f; reads %.2f GB, "
+                   "staging starts %.0f s ahead\n",
+                   s.zoom, s.cw, s.ch, s.cx, s.cy, 100.0 * s.cw * s.ch / ((double)W * H), s.cw / s.zoom, s.ch / s.zoom,
+                   OvStageReadBytes(s, vw, vh) / 1073741824.0, OvStageLeadSeconds(s, vw, vh));
+        } else if (cfg.overviewWholeEvery > 0) {
+            double z = 0;
+            int cx = 0, cy = 0, cw = 0, ch = 0;
+            if (!OvWholeView(m, vw, vh, kOvMaxZoom, kOvWholeBudgetFactor * kOvStageBudget, kOvMaxTextureDim, &z, &cx, &cy,
+                             &cw, &ch))
+                printf("  no whole-image view: no clean rectangle holds the screen, or it is under %gx the screen\n",
+                       kOvMinZoom);
+            else
+                printf("  no whole-image view: no stop's pass runs through its %dx%d rectangle at (%d,%d) at %.3gx\n",
+                       cw, ch, cx, cy, z);
+        }
         if (largest >= 0) {
             const OvStop& s = stops[(size_t)largest];
             printf("  largest stop (%.3gx): reads %.2f GB before the overview, staging starts %.0f s ahead "

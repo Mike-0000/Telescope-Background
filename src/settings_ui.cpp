@@ -102,6 +102,9 @@ enum Id : int {
     ID_OV_HOLD_ED,
     ID_OV_HOLD_UD,
     ID_OV_SUMMARY,
+    ID_OV_WHOLE,
+    ID_OV_WHOLE_ED,
+    ID_OV_WHOLE_UD,
 };
 
 struct Preset {
@@ -572,7 +575,18 @@ void SettingsWindow::Build() {
     y += 40;
     // Two lines for zooms above 8 (UpdateEnables), with room for their descenders at 150% and above.
     AddCaption(kPageOverview, L"", X, y, W, 38, ID_OV_ZOOM_HINT);
-    y += 50;
+    y += 54;
+    AddLabel(kPageOverview, L"The whole image", X, y, W, 22, Font::Section);
+    y += 26;
+    AddCaption(kPageOverview,
+               L"Pulls back until the whole image is on screen, trimmed to its largest rectangle without the "
+               L"ragged black edges, with black bars where its shape differs from the screen's.",
+               X, y, W, 38);
+    y += 42;
+    Add(kPageOverview, WC_BUTTONW, L"Show the whole image every", WS_GROUP | check, X, y + 1, 250, 26, ID_OV_WHOLE);
+    AddNumber(kPageOverview, F, y, 76, ID_OV_WHOLE_ED, ID_OV_WHOLE_UD, 1, 64);
+    AddLabel(kPageOverview, L"overviews (1 = every one)", U, y + 4, W - (U - X), 22);
+    y += 48;
     // Timing panel (painted in Paint(), like the estimate panel on the Motion page).
     HWND o1 = AddLabel(kPageOverview, L"Estimated timing", X + 20, y + 12, W - 40, 22, Font::Semibold);
     HWND o2 = AddLabel(kPageOverview, L"Calculating...", X + 20, y + 36, W - 40, 40, Font::Body, ID_OV_SUMMARY);
@@ -882,6 +896,8 @@ void SettingsWindow::SetUi(const Config& c) {
                    OneDecimal((std::min)(kMaxOverviewZoom, (std::max)(kMinOverviewZoom, c.overviewZoom))).c_str());
     SetDlgItemInt(hwnd_, ID_OV_ZOOMSEC_ED, (UINT)std::lround(c.overviewZoomSeconds), FALSE);
     SetDlgItemInt(hwnd_, ID_OV_HOLD_ED, (UINT)std::lround(c.overviewHoldSeconds), FALSE);
+    CheckDlgButton(hwnd_, ID_OV_WHOLE, c.overviewWholeEvery > 0 ? BST_CHECKED : BST_UNCHECKED);
+    SetDlgItemInt(hwnd_, ID_OV_WHOLE_ED, (UINT)(std::max)(1, c.overviewWholeEvery), FALSE);
     CheckDlgButton(hwnd_, ID_P_LOCK, c.pauseWhenLocked ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, ID_P_FS, c.pauseWhenFullscreen ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, ID_P_BATT, c.pauseOnBattery ? BST_CHECKED : BST_UNCHECKED);
@@ -931,6 +947,9 @@ Config SettingsWindow::FromUi() const {
     c.overviewZoom = ZoomFromUi();
     c.overviewZoomSeconds = num(ID_OV_ZOOMSEC_ED, 1, 60, saved_.overviewZoomSeconds);
     c.overviewHoldSeconds = num(ID_OV_HOLD_ED, 0, 600, saved_.overviewHoldSeconds);
+    c.overviewWholeEvery = IsDlgButtonChecked(hwnd_, ID_OV_WHOLE) == BST_CHECKED
+                               ? (int)num(ID_OV_WHOLE_ED, 1, 64, (std::max)(1, saved_.overviewWholeEvery))
+                               : 0;
     c.pauseWhenLocked = IsDlgButtonChecked(hwnd_, ID_P_LOCK) == BST_CHECKED;
     c.pauseWhenFullscreen = IsDlgButtonChecked(hwnd_, ID_P_FS) == BST_CHECKED;
     c.pauseOnBattery = IsDlgButtonChecked(hwnd_, ID_P_BATT) == BST_CHECKED;
@@ -966,7 +985,7 @@ bool SettingsWindow::SamePlayback(const Config& a, const Config& b) {
            a.pauseWhenFullscreen == b.pauseWhenFullscreen && a.pauseOnBattery == b.pauseOnBattery &&
            a.overview == b.overview && a.overviewEveryPasses == b.overviewEveryPasses &&
            std::fabs(a.overviewZoom - b.overviewZoom) < 1e-6 && a.overviewZoomSeconds == b.overviewZoomSeconds &&
-           a.overviewHoldSeconds == b.overviewHoldSeconds;
+           a.overviewHoldSeconds == b.overviewHoldSeconds && a.overviewWholeEvery == b.overviewWholeEvery;
 }
 
 bool SettingsWindow::SameStorage(const Config& a, const Config& b) {
@@ -989,8 +1008,11 @@ void SettingsWindow::UpdateEnables() {
                    Fmt(L"%d%%", (int)SendMessageW(Ctl(ID_OVERLAP_TB), TBM_GETPOS, 0, 0)).c_str());
     const bool overview = IsDlgButtonChecked(hwnd_, ID_OV_ENABLE) == BST_CHECKED;
     for (int id : {ID_OV_EVERY_ED, ID_OV_EVERY_UD, ID_OV_ZOOM_ED, ID_OV_ZOOM_UD, ID_OV_ZOOMSEC_ED, ID_OV_ZOOMSEC_UD,
-                   ID_OV_HOLD_ED, ID_OV_HOLD_UD})
+                   ID_OV_HOLD_ED, ID_OV_HOLD_UD, ID_OV_WHOLE})
         EnableWindow(Ctl(id), overview);
+    const bool whole = overview && IsDlgButtonChecked(hwnd_, ID_OV_WHOLE) == BST_CHECKED;
+    EnableWindow(Ctl(ID_OV_WHOLE_ED), whole);
+    EnableWindow(Ctl(ID_OV_WHOLE_UD), whole);
     const double zoom = ZoomFromUi();
     SetWindowTextW(Ctl(ID_OV_ZOOM_NOTE),
                    Fmt(L"an area %s screens wide and tall", OneDecimal(zoom).c_str()).c_str());

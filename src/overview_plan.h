@@ -32,6 +32,8 @@ constexpr double kOvPhiBase = 0.14;          // stop position on its row: phi = 
 constexpr double kOvPhiRange = 0.72;         //   frac(0.5 + step * g) for block g
 constexpr double kOvPhiStep = 0.618034;
 constexpr size_t kOvStageBudget = (size_t)512 << 20;  // staged pixel bytes per stop, at most
+constexpr int kOvWholeBudgetFactor = 2;      // a whole-image stop may stage this many times the budget (1 GiB):
+                                             //   ~370 MB on 2560x1440, ~700 MB on 3840x2160
 constexpr int kOvStripRows = 512;            // the stage job reads R1 a row of cache tiles (TILE) at a time
 constexpr size_t kOvStripBudget = (size_t)256 << 20;  // into an R1-wide RGB strip of this many bytes, at most:
 constexpr int kOvMaxStripWidth = (int)(kOvStripBudget / (3 * kOvStripRows));  // R1 at most 174762 px wide
@@ -126,6 +128,12 @@ struct OvStop {
     double zoom = 0;       // Z, in [kOvMinZoom, kOvMaxZoom]
     int x1 = 0, y1 = 0;    // R1 origin
     double hx = 0, hy = 0; // the zoomed-out view's offset in R1 (OvViewOffset; 0 when Z = 2^K)
+    // A whole-image stop (BuildOverviewSchedule's wholeEvery): the zoomed-out view frames the
+    // content rect C = (cx, cy, cw, ch), the image's largest clean rectangle (OvWholeRect), and
+    // every R1 pixel outside C is staged as black (the bars where C's shape differs from the
+    // screen's). R1 then need not lie in the image or on valid blocks; C does, and holds R0.
+    bool whole = false;
+    int cx = 0, cy = 0, cw = 0, ch = 0;
 };
 
 // Sets stop->hx, hy for a stop whose R0 lies in R1: the smallest offsets placing the zoomed-out
@@ -145,6 +153,27 @@ double OvStopFraction(int g);
 bool OvFitR1(const OvValidity& v, int x0, int y0, int viewW, int viewH, double zoom, int prefX, int prefY,
              int* x1, int* y1);
 
+// The image's largest clean rectangle: the axis-aligned rect of most area that lies in the
+// image and (skipEmpty) on valid blocks only (block-aligned, clipped to the image), so it holds
+// none of the ragged black margin. Without a map, the whole image. Only rects at least
+// minW x minH count. False if there is none.
+bool OvWholeRect(const OvMap& map, int* x, int* y, int* w, int* h, int minW = 1, int minH = 1);
+
+// The zoom and content rect of a whole-image view for a viewW x viewH screen: C = the clean
+// rect, Z = max(cw / viewW, ch / viewH) so that C fills the screen along one axis (black bars
+// along the other). C must hold the view with a pixel to spare on each side. Where Z would
+// exceed maxZoom (and kOvMaxZoom), R1 would be wider than kOvMaxStripWidth, or the layout (of a
+// stop at C's centre, the largest) would exceed maxBytes or maxTextureDim, Z is lowered (by
+// kOvZoomBackoff steps for the layout) and C cropped about its centre to Z*viewW x Z*viewH.
+// False if there is no such rect or Z < kOvMinZoom (an image under 1.5 screens: no whole view).
+bool OvWholeView(const OvMap& map, int viewW, int viewH, double maxZoom, size_t maxBytes, int maxTextureDim,
+                 double* zoom, int* cx, int* cy, int* cw, int* ch);
+
+// Fills a whole-image stop's R1 origin and view offset for R0 = (x0, y0) given zoom and C
+// (stop->zoom, cx, cy, cw, ch set): the zoomed-out view is centred on C (to within half an
+// image pixel). False unless R0 lies in C and in the zoomed-out view, which lies in R1.
+bool OvPlaceWhole(OvStop* stop, int viewW, int viewH);
+
 // Plans every overview of a path. Passes are grouped in path order into blocks of
 // everyPasses (an image with fewer passes uses its own pass count as one block); every
 // complete block gets one stop on its last pass at OvStopFraction(g), framed as the design
@@ -160,11 +189,15 @@ bool OvFitR1(const OvValidity& v, int x0, int y0, int viewW, int viewH, double z
 // within the final gap of the largest that fits (fitting only grows easier as the zoom
 // shrinks). Blocks where not even kOvMinZoom fits get no stop; images too small for
 // kOvMinZoom (or maxZoom below it) get none at all.
+// wholeEvery N >= 1 makes every Nth overview a whole-image stop (OvStop::whole, OvWholeView
+// with kOvMaxZoom, not maxZoom): the block whose turn it is places R0 inside C, as near its
+// preferred spot as the pass allows, within kOvWholeBudgetFactor * maxBytes and the texture limit; a block whose
+// pass does not run through C gets a normal stop and the next block tries again. 0: none.
 // Stops are returned in path order. cancelled (optional) is polled before every block and
 // every fit attempt; once it returns true the plan gives up and returns no stops.
 std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, int viewW, int viewH,
                                           int everyPasses, double maxZoom, size_t maxBytes, int maxTextureDim,
-                                          const std::function<bool()>& cancelled = {});
+                                          const std::function<bool()>& cancelled = {}, int wholeEvery = 0);
 
 // ---------------------------------------------------------------------------------------
 // Pyramid layout.

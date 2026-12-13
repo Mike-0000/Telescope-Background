@@ -12,6 +12,8 @@ on screen, crossfades to the next image, and loops.
 - **Overviews.** Every 4 passes the pan eases to a stop, zooms out (4x by default) to show the
   passes just toured, holds, zooms back in to the very same pixel and eases back to speed, in
   about 24 s. This is the only time a downscaled view is shown; `overview=0` turns it off.
+  Optionally every Nth overview pulls back to the **whole image** instead, trimmed to its
+  largest rectangle without the ragged black edges (`overview_whole_every`).
 - **Behind the desktop icons**, like a normal wallpaper, on both Explorer layouts (Windows 11
   24H2+ and older Windows 10/11).
 - **No third-party libraries.** C++17 and Windows APIs only (Win32, Direct3D 11, DXGI). The
@@ -63,7 +65,7 @@ GitHub Actions (`.github/workflows/build.yml`) builds every push and runs the de
 publish a release, bump `src/version.h` and push a matching tag:
 
 ```powershell
-git tag v1.3.0; git push origin v1.3.0
+git tag v1.4.0; git push origin v1.4.0
 ```
 
 The workflow attaches `TelescopeBackground-Setup.exe` and its SHA-256 to the release, and the
@@ -84,7 +86,7 @@ Command line, run against the running instance:
 | `--settings` | open the settings window |
 | `--verify-screen` | pause, capture the desktop, compare with the image pixels, resume |
 | `--check-paths [W H]` | plan every prepared image and check that no position shows margin or solid black |
-| `--check-overviews [W H] [--zoom Z]` | plan every prepared image's overviews and check each wide view against the margin; per image it prints the largest zoom the image allows, the zooms its stops got, the disk read and staging lead of the largest, and why any block has no overview. `--zoom` tries another `overview_zoom` without saving it |
+| `--check-overviews [W H] [--zoom Z] [--whole N]` | plan every prepared image's overviews and check each wide view against the margin; per image it prints the largest zoom the image allows, the zooms its stops got, the disk read and staging lead of the largest, its whole-image rectangle, and why any block has no overview. `--zoom` and `--whole` try another `overview_zoom` or `overview_whole_every` without saving it |
 | `--prepare` | build missing caches now |
 | `--download-images [DIR]` | download the missing NASA images now (resumable) |
 | `--uninstall [--delete-data]` | remove; `--delete-data` also deletes the NASA images, prepared copies and settings |
@@ -103,7 +105,8 @@ four pages:
   moving on when the time is up. A panel shows how long one loop of all images takes.
 - **Overview**: whether to zoom out every few passes, how often, how far (1.5x to 64x; a high
   value pulls back as far as each image allows), how long each zoom and the hold take, and how
-  long one overview lasts.
+  long one overview lasts. **Show the whole image every N overviews** makes every Nth overview
+  (1 = all of them) pull back until the whole image is on screen instead.
 - **Images**: every image with its size, passes, share shown, speed and tour time for your
   screen, recalculated as you change settings. Untick images to leave them out. Order (by name or
   shuffle), random start point, crossfade length, minimum time per image, black margins.
@@ -135,6 +138,7 @@ applies when the wallpaper restarts.
 | `overview` | 1 | every few passes, ease to a stop, zoom out to show the passes just toured, hold, then zoom back in to the same pixel and carry on (`0`: always pan at 1:1, exactly as before) |
 | `overview_every_passes` | 4 | passes between overviews (1-64) |
 | `overview_zoom` | 4 | how far to zoom out, 1.5 to 64 times; decimals are fine (`5.5` or `5,5`). Each overview zooms out as far as it can up to this, so a high value means "as far as each image allows": the image's size sets the limit (a 55320-pixel-wide image allows about 21.6x on a 2560x1440 screen; 64x needs an image 64 screens wide), and so does the 512 MB staging limit (16x on a single 4K screen falls back to about 13.6x; three 1440p screens side by side get at most about 6x), down to 1.5x. Larger zooms read much more of the image from disk before each overview: about 0.2 GB at 4x, 2.9 GB at 16x and 5 GB at 21.6x on a 2560x1440 screen, read in the background starting from 20 s to several minutes ahead; a stop too near to be read in time is skipped |
+| `overview_whole_every` | 0 | every Nth overview shows the whole image instead (1-64; `1` = every overview, `0` = never): the image's largest rectangle that holds none of the ragged black margin, fitted to the screen with black bars along the other side (Orion on 2560x1440: 51840x47616 px at about 33x, 77% of the image). The stop is placed where the pan is inside that rectangle; on a pass that does not run through it, that overview is a normal one and the next one tries again. It reads more of the image before the overview (up to about 7 GB, starting about 2 minutes ahead) and may stage up to 1 GB (about 370 MB on 2560x1440) |
 | `overview_zoom_seconds` | 6 | seconds each zoom, out and back in, takes (1-60) |
 | `overview_hold_seconds` | 8 | seconds the zoomed-out view is held (0-600) |
 | `pause_when_locked` | 1 | hold the pan while locked or the display is off |

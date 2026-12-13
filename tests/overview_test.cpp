@@ -1460,6 +1460,238 @@ void TestRealSize() {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Whole-image stops.
+
+// Largest valid block-aligned rect by brute force (pixel area, edges clipped as RectValid sees them).
+int64_t NaiveWholeArea(const Synth& s) {
+    int64_t best = 0;
+    for (int by0 = 0; by0 < s.mh; by0++)
+        for (int bx0 = 0; bx0 < s.mw; bx0++)
+            for (int by1 = by0; by1 < s.mh; by1++)
+                for (int bx1 = bx0; bx1 < s.mw; bx1++) {
+                    const int x = bx0 * s.B, y = by0 * s.B;
+                    const int w = (bx1 == s.mw - 1 ? s.W : (bx1 + 1) * s.B) - x;
+                    const int h = (by1 == s.mh - 1 ? s.H : (by1 + 1) * s.B) - y;
+                    if ((int64_t)w * h > best && NaiveValid(s, true, x, y, w, h)) best = (int64_t)w * h;
+                }
+    return best;
+}
+
+// Checks a schedule with whole-image stops every `whole` overviews.
+void CheckWholeSchedule(const OvPath& op, const Synth& s, int vw, int vh, int every, double maxZoom, int whole,
+                        size_t maxBytes, const char* name, int* nWhole) {
+    const OvMap m = s.Ov(true);
+    const std::vector<OvStop> stops =
+        BuildOverviewSchedule(op, m, vw, vh, every, maxZoom, maxBytes, kOvMaxTextureDim, {}, whole);
+    double Z = 0;
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    const bool have = OvWholeView(m, vw, vh, kOvMaxZoom, kOvWholeBudgetFactor * maxBytes, kOvMaxTextureDim, &Z, &cx, &cy, &cw, &ch);
+    // Without whole stops the schedule is the plain one.
+    const std::vector<OvStop> plain = BuildOverviewSchedule(op, m, vw, vh, every, maxZoom, maxBytes, kOvMaxTextureDim);
+    if (whole == 0) CHECK(stops.size() == plain.size(), "%s: whole=0 changed the schedule", name);
+    int since = 0;
+    double prevDist = -1;
+    for (const OvStop& st : stops) {
+        CHECK(st.dist > prevDist, "%s: stops out of order", name);
+        prevDist = st.dist;
+        int x = 0, y = 0;
+        op.AtPixel(st.dist, &x, &y);
+        CHECK(x == st.x0 && y == st.y0, "%s: AtPixel(dist) %d,%d != %d,%d", name, x, y, st.x0, st.y0);
+        CHECK(st.passStart < st.dist && st.dist < st.passEnd, "%s: stop not inside its pass", name);
+        CHECK(OvLayoutBytes(LayoutFor(st, vw, vh)) <= (st.whole ? kOvWholeBudgetFactor : 1) * maxBytes,
+              "%s: layout over budget", name);
+        if (!st.whole) {
+            since++;
+            // A normal stop where a whole one was due: its pass does not run through C (with a
+            // pixel to spare) between its stop margins, or the whole view is over the budget.
+            if (whole > 0 && have && since >= whole) {
+                const OvRow& row = op.rows[(size_t)st.row];
+                const int len = row.xb - row.xa, margin = (std::min)(vw, len / 4);
+                const bool rowIn = row.y > cy && row.y + vh < cy + ch;
+                const bool xIn = (std::max)(row.xa + margin, cx + 1) <= (std::min)(row.xb - margin, cx + cw - vw - 1);
+                OvStop t;
+                t.whole = true;
+                t.zoom = Z;
+                t.x0 = st.x0;
+                t.y0 = st.y0;
+                t.cx = cx;
+                t.cy = cy;
+                t.cw = cw;
+                t.ch = ch;
+                const bool overBudget = !OvPlaceWhole(&t, vw, vh) ||
+                                        OvLayoutBytes(LayoutFor(t, vw, vh)) > kOvWholeBudgetFactor * maxBytes;
+                CHECK(!(rowIn && xIn) || overBudget, "%s: normal stop at row %d where a whole one was due and fits", name,
+                      st.row);
+            }
+            continue;
+        }
+        ++*nWhole;
+        CHECK(whole > 0 && have, "%s: whole stop without the setting", name);
+        CHECK(since + 1 >= whole, "%s: whole stop after %d normal ones (every %d)", name, since, whole);
+        since = 0;
+        CHECK(st.zoom == Z && st.cx == cx && st.cy == cy && st.cw == cw && st.ch == ch, "%s: whole view differs", name);
+        CHECK(NaiveValid(s, true, st.cx, st.cy, st.cw, st.ch), "%s: C not valid", name);
+        CHECK(st.x0 >= st.cx && st.y0 >= st.cy && st.x0 + vw <= st.cx + st.cw && st.y0 + vh <= st.cy + st.ch,
+              "%s: R0 not in C", name);
+        const int64_t W1 = OvR1Size(Z, vw), H1 = OvR1Size(Z, vh);
+        const double vx = st.x1 + st.hx, vy = st.y1 + st.hy;
+        CHECK(st.hx >= 0 && st.hy >= 0 && st.hx + Z * vw <= W1 && st.hy + Z * vh <= H1, "%s: view not in R1", name);
+        CHECK(vx <= st.x0 && vy <= st.y0 && vx + Z * vw >= st.x0 + vw && vy + Z * vh >= st.y0 + vh,
+              "%s: R0 not in the zoomed-out view", name);
+        // V centred on C to within half a pixel, C filling it along one axis (unless cropped).
+        CHECK(std::fabs(vx + Z * vw / 2 - (cx + cw / 2.0)) <= 0.5 + 1e-9 &&
+                  std::fabs(vy + Z * vh / 2 - (cy + ch / 2.0)) <= 0.5 + 1e-9,
+              "%s: view not centred on C", name);
+        CHECK(Z * vw >= cw - 1e-6 && Z * vh >= ch - 1e-6 &&
+                  (std::fabs(Z * vw - cw) < 1 || std::fabs(Z * vh - ch) < 1),
+              "%s: C (%dx%d) not fitted at %gx", name, cw, ch, Z);
+        CheckLayout(st, vw, vh, name);
+    }
+}
+
+void TestWhole() {
+    // The largest clean rect against brute force, on small random maps.
+    for (int seed = 1; seed <= 40; seed++) {
+        Rng rng(seed);
+        Synth s;
+        s.Init(rng.Int(200, 700), rng.Int(150, 500), 32, 0);
+        for (int e = 0; e < 4; e++)
+            s.FillEllipse(rng.Int(0, s.W), rng.Int(0, s.H), rng.Int(60, 300), rng.Int(60, 250), 255);
+        for (int e = 0; e < 6; e++) s.At(rng.Int(0, s.mw - 1), rng.Int(0, s.mh - 1)) = (uint8_t)(rng.Int(0, 1) * 255);
+        int x, y, w, h;
+        const bool ok = OvWholeRect(s.Ov(true), &x, &y, &w, &h);
+        const int64_t best = NaiveWholeArea(s);
+        CHECK(ok == (best > 0) && (int64_t)w * h == best, "seed %d: whole rect %dx%d, brute force area %lld", seed, w, h,
+              (long long)best);
+        CHECK(!ok || NaiveValid(s, true, x, y, w, h), "seed %d: whole rect not valid", seed);
+        CHECK(OvWholeRect(s.Ov(false), &x, &y, &w, &h) && x == 0 && y == 0 && w == s.W && h == s.H,
+              "seed %d: without the map, not the whole image", seed);
+    }
+    // The view: fitted to the screen, cropped where the zoom is capped, none below 1.5x.
+    {
+        Synth s;
+        s.Init(6400, 2000, 32, 255);
+        double Z;
+        int cx, cy, cw, ch;
+        CHECK(OvWholeView(s.Ov(), 320, 180, 64, kOvStageBudget, kOvMaxTextureDim, &Z, &cx, &cy, &cw, &ch) && Z == 20 && cw == 6400 && ch == 2000,
+              "wide image: %gx, %dx%d", Z, cw, ch);
+        CHECK(OvWholeView(s.Ov(), 320, 180, 8, kOvStageBudget, kOvMaxTextureDim, &Z, &cx, &cy, &cw, &ch) && Z == 8 && cw == 2560 && ch == 1440 &&
+                  cx == 1920 && cy == 280,
+              "capped: %gx, %dx%d at %d,%d", Z, cw, ch, cx, cy);
+        CHECK(!OvWholeView(s.Ov(), 6400, 2000, 64, kOvStageBudget, kOvMaxTextureDim, &Z, &cx, &cy, &cw, &ch), "1x: a whole view");
+        // Over the staging budget at the fitted zoom (K = 5 on 7680x2160): lowered until it fits.
+        Synth t;
+        t.Init(30000, 40000, 32, 255);
+        const size_t budget = kOvWholeBudgetFactor * kOvStageBudget;
+        CHECK(OvWholeView(t.Ov(), 7680, 2160, 64, budget, kOvMaxTextureDim, &Z, &cx, &cy, &cw, &ch) && Z < 40000.0 / 2160 &&
+                  Z > 10 && ch == (int)std::floor(Z * 2160) && cw == 30000,
+              "budget: %gx, %dx%d", Z, cw, ch);
+        OvStop st;
+        st.whole = true;
+        st.zoom = Z;
+        st.cx = cx;
+        st.cy = cy;
+        st.cw = cw;
+        st.ch = ch;
+        st.x0 = cx + (cw - 7680) / 2;
+        st.y0 = cy + (ch - 2160) / 2;
+        CHECK(OvPlaceWhole(&st, 7680, 2160) && OvLayoutBytes(LayoutFor(st, 7680, 2160)) <= budget, "budget: layout");
+        // A long thin band has more area than the square, but cannot hold the view.
+        Synth b;
+        b.Init(12000, 4000, 32, 0);
+        for (int bx = 0; bx < b.mw; bx++)
+            for (int by = 0; by < 1000 / 32; by++) b.At(bx, by) = 255;
+        for (int bx = 0; bx < 3008 / 32; bx++)
+            for (int by = 1024 / 32; by < 4000 / 32; by++) b.At(bx, by) = 255;
+        CHECK(OvWholeView(b.Ov(), 1600, 1100, 64, budget, kOvMaxTextureDim, &Z, &cx, &cy, &cw, &ch) && ch > 1100 &&
+                  cw >= 1602,
+              "band: %dx%d at %d,%d", cw, ch, cx, cy);
+    }
+    // Schedules on mosaics.
+    struct Case {
+        const char* name;
+        Synth s;
+        int vw, vh;
+    };
+    std::vector<Case> cases;
+    {
+        Case c{"tilted", {}, 320, 180};
+        c.s.Init(4100, 3050, 32, 0);
+        c.s.FillRotRect(2050, 1525, 1850, 1300, 4);
+        cases.push_back(c);
+    }
+    {
+        Case c{"tall ellipse", {}, 256, 144};
+        c.s.Init(3000, 4200, 32, 0);
+        c.s.FillEllipse(1500, 2100, 1450, 2050, 255);
+        cases.push_back(c);
+    }
+    {
+        Case c{"ellipses", {}, 333, 187};
+        c.s.Init(3900, 2900, 32, 0);
+        Rng rng(77);
+        for (int e = 0; e < 7; e++)
+            c.s.FillEllipse(rng.Int(400, 3500), rng.Int(300, 2600), rng.Int(500, 1300), rng.Int(400, 1000), 255);
+        cases.push_back(c);
+    }
+    {
+        Case c{"capped", {}, 32, 18};  // the whole image needs ~125x: 64x and a crop
+        c.s.Init(4000, 2000, 32, 0);
+        c.s.FillRotRect(2000, 1000, 1950, 950, 1);
+        cases.push_back(c);
+    }
+    for (auto& c : cases) {
+        PanPath pp;
+        pp.Build(c.s.Plan(c.vw, c.vh));
+        const OvPath op = FromPan(pp);
+        int n = 0;
+        for (int every : {1, 3})
+            for (int whole : {0, 1, 2, 5})
+                for (double mz : {2.0, 8.0}) {
+                    char name[96];
+                    snprintf(name, sizeof name, "%s every=%d whole=%d zoom=%g", c.name, every, whole, mz);
+                    CheckWholeSchedule(op, c.s, c.vw, c.vh, every, mz, whole, kOvStageBudget, name, &n);
+                }
+        CHECK(n > 0, "%s: no whole-image stops", c.name);
+        double Z;
+        int cx, cy, cw, ch;
+        OvWholeView(c.s.Ov(), c.vw, c.vh, kOvMaxZoom, kOvWholeBudgetFactor * kOvStageBudget, kOvMaxTextureDim, &Z, &cx, &cy, &cw, &ch);
+        printf("  %-14s whole %dx%d at (%d,%d), %.3gx: %d whole-image stops (all settings)\n", c.name, cw, ch, cx, cy, Z, n);
+    }
+    // Real size: the tilted 55320x57844 mosaic on 2560x1440 and on 7680x1440 (strip-limited).
+    for (int vw : {2560, 7680}) {
+        Synth s;
+        s.Init(55320, 57844, 32, 0);
+        s.FillRotRect(55320 / 2.0, 57844 / 2.0, 55320 * 0.47, 57844 * 0.46, -2.0);
+        PanPath pp;
+        pp.Build(s.Plan(vw, 1440));
+        const OvPath op = FromPan(pp);
+        char name[64];
+        snprintf(name, sizeof name, "55320x57844 %dx1440 whole", vw);
+        int n = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        CheckWholeSchedule(op, s, vw, 1440, 4, 16, 1, kOvStageBudget, name, &n);
+        double Z;
+        int cx, cy, cw, ch;
+        OvWholeView(s.Ov(), vw, 1440, kOvMaxZoom, kOvWholeBudgetFactor * kOvStageBudget, kOvMaxTextureDim, &Z, &cx, &cy, &cw, &ch);
+        OvStop t;
+        t.whole = true;
+        t.zoom = Z;
+        t.cx = cx;
+        t.cy = cy;
+        t.cw = cw;
+        t.ch = ch;
+        t.x0 = cx + cw / 2;
+        t.y0 = cy + ch / 2;
+        OvPlaceWhole(&t, vw, 1440);
+        printf("  %-34s %dx%d at %.3gx, R1 %lldx%lld, stage %.0f MB: %d whole-image stops (%.0f ms with checks)\n", name,
+               cw, ch, Z, (long long)OvR1Size(Z, vw), (long long)OvR1Size(Z, 1440),
+               OvLayoutBytes(LayoutFor(t, vw, 1440)) / 1048576.0, n, Ms(t0));
+        CHECK(n > 0 && OvR1Size(Z, vw) <= kOvMaxStripWidth, "%s: %d stops", name, n);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1473,6 +1705,7 @@ int main() {
     TestPyramid();
     TestPathsAndSchedules();
     TestRealSize();
+    TestWhole();
     if (g_fail) {
         printf("overview_test: %d FAILED\n", g_fail);
         return 1;

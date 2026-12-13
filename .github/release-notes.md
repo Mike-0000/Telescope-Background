@@ -8,6 +8,15 @@
 - Running a newer Setup over an existing install updates it and keeps your images, progress
   and settings. Uninstall in **Settings > Apps > Installed apps > Telescope Background**.
 
+**New in 1.4.0**
+
+- **The whole image:** turn on **Show the whole image every N overviews** on the **Overview**
+  page in Settings, and every Nth overview zooms all the way out to the whole picture, framed
+  to its largest clean rectangle so the jagged black edges stay out of view. Set N to 1 to see
+  the whole image at every overview.
+- **Deeper zoom-outs:** the overview zoom now goes up to 64�. Each image pulls back as far as
+  it allows without showing the black margin.
+
 **New in 1.3.0**
 
 - **Any zoom-out level:** the overview's zoom is no longer limited to 2×, 4× or 8×. Set any

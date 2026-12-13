@@ -251,6 +251,136 @@ bool OvViewOffset(OvStop* stop, int viewW, int viewH) {
 }
 
 // ---------------------------------------------------------------------------------------
+// Whole-image view.
+
+// Largest rectangle in the histogram of valid-block runs, row by row (O(mapW * mapH)). Block
+// ranges become pixel ranges like OvValidity::RectValid sees them: the last block row and
+// column reach the image's edge.
+bool OvWholeRect(const OvMap& m, int* x, int* y, int* w, int* h, int minW, int minH) {
+    *x = *y = *w = *h = 0;
+    if (m.imageW <= 0 || m.imageH <= 0 || m.imageW < minW || m.imageH < minH) return false;
+    const bool useMap = m.skipEmpty && m.map && m.mapW > 0 && m.mapH > 0 && m.block > 0;
+    if (!useMap) {
+        *w = m.imageW;
+        *h = m.imageH;
+        return true;
+    }
+    const int B = m.block, mw = m.mapW, mh = m.mapH;
+    auto edgeX = [&](int b) { return b >= mw ? m.imageW : (std::min)(b * B, m.imageW); };  // pixel x of block b's left edge
+    auto edgeY = [&](int b) { return b >= mh ? m.imageH : (std::min)(b * B, m.imageH); };
+    std::vector<int> run((size_t)mw, 0), stack;
+    stack.reserve((size_t)mw + 1);
+    int64_t best = 0;
+    for (int by = 0; by < mh; by++) {
+        for (int bx = 0; bx < mw; bx++) run[(size_t)bx] = m.map[(size_t)by * mw + bx] >= 128 ? run[(size_t)bx] + 1 : 0;
+        stack.clear();
+        for (int bx = 0; bx <= mw; bx++) {
+            const int cur = bx < mw ? run[(size_t)bx] : 0;
+            while (!stack.empty() && run[(size_t)stack.back()] >= cur) {
+                const int top = stack.back();
+                stack.pop_back();
+                const int hb = run[(size_t)top];
+                if (hb == 0) continue;
+                const int b0 = stack.empty() ? 0 : stack.back() + 1;  // blocks b0 .. bx - 1, rows by - hb + 1 .. by
+                const int px0 = edgeX(b0), px1 = edgeX(bx), py0 = edgeY(by - hb + 1), py1 = edgeY(by + 1);
+                const int64_t area = (int64_t)(px1 - px0) * (py1 - py0);
+                if (area > best && px1 - px0 >= minW && py1 - py0 >= minH) {
+                    best = area;
+                    *x = px0;
+                    *y = py0;
+                    *w = px1 - px0;
+                    *h = py1 - py0;
+                }
+            }
+            stack.push_back(bx);
+        }
+    }
+    return best > 0;
+}
+
+bool OvWholeView(const OvMap& map, int viewW, int viewH, double maxZoom, size_t maxBytes, int maxTextureDim,
+                 double* zoom, int* cx, int* cy, int* cw, int* ch) {
+    *zoom = 0;
+    if (viewW <= 0 || viewH <= 0 || !OvWholeRect(map, cx, cy, cw, ch, viewW + 2, viewH + 2)) return false;
+    double Z = (std::max)((double)*cw / viewW, (double)*ch / viewH);
+    Z = (std::min)(Z, (std::min)(maxZoom, kOvMaxZoom));
+    // R1 no wider than the stage job's strip allows (as OvZoomForImage rounds).
+    for (int i = 0; i < 64 && Z >= kOvMinZoom && OvR1Size(Z, viewW) > kOvMaxStripWidth; i++) {
+        const int64_t q = (int64_t)1 << (OvZoomDepth(Z) - 1);
+        Z = (std::min)(Z, (double)(kOvMaxStripWidth / q * q) / viewW) * (1 - 1e-12);
+    }
+    if (!(Z >= kOvMinZoom) || OvR1Size(Z, viewW) > kOvMaxStripWidth) return false;
+    // The staging limits: the layout of a stop with R0 at C's centre (the largest; nearer R1's
+    // edges levels are clipped smaller), at Z, then Z * kOvZoomBackoff^n down to kOvMinZoom.
+    for (int i = 0;; i++) {
+        OvStop t;
+        t.whole = true;
+        t.zoom = Z;
+        t.cw = (int)(std::min)((int64_t)*cw, (int64_t)std::floor(Z * viewW));  // C cropped as below
+        t.ch = (int)(std::min)((int64_t)*ch, (int64_t)std::floor(Z * viewH));
+        t.cx = *cx + (*cw - t.cw) / 2;
+        t.cy = *cy + (*ch - t.ch) / 2;
+        t.x0 = t.cx + (t.cw - viewW) / 2;
+        t.y0 = t.cy + (t.ch - viewH) / 2;
+        OvPlaceWhole(&t, viewW, viewH);  // (sets x1, hx for the layout)
+        const OvLayout lay = LayoutFor(t, viewW, viewH);
+        if (lay.K > 0 && OvLayoutBytes(lay) <= maxBytes && OvLayoutMaxDim(lay) <= maxTextureDim) break;
+        if (Z <= kOvMinZoom || i >= kOvMaxZoomTries) return false;
+        Z = (std::max)(kOvMinZoom, Z * kOvZoomBackoff);
+    }
+    // Crop C about its centre where the zoom was lowered.
+    const int64_t maxW = (int64_t)std::floor(Z * viewW), maxH = (int64_t)std::floor(Z * viewH);
+    if (*cw > maxW) {
+        *cx += (int)((*cw - maxW) / 2);
+        *cw = (int)maxW;
+    }
+    if (*ch > maxH) {
+        *cy += (int)((*ch - maxH) / 2);
+        *ch = (int)maxH;
+    }
+    *zoom = Z;
+    return true;
+}
+
+bool OvPlaceWhole(OvStop* stop, int viewW, int viewH) {
+    stop->x1 = stop->y1 = 0;
+    stop->hx = stop->hy = 0;
+    const double Z = stop->zoom;
+    const int64_t W1 = OvR1Size(Z, viewW), H1 = OvR1Size(Z, viewH);
+    if (W1 <= 0 || H1 <= 0 || W1 > INT_MAX || H1 > INT_MAX || stop->cw <= 0 || stop->ch <= 0) return false;
+    // Per axis: the view's origin v centred on C, as an integer R1 origin and an offset within
+    // R1's slack (R1 - Z*view, under 2^(K-1); 0 for Z = 2^K), moved by at most half a pixel
+    // where the slack is under one pixel.
+    auto axis = [](int c0, int cn, double span, int64_t R, int* o, double* off) {
+        const double v = c0 + cn / 2.0 - span / 2;
+        const double slack = (double)R - span;
+        double f = std::floor(v), h = v - f;
+        if (h > slack) {
+            if (h - slack <= 1 - h) {
+                h = slack;
+            } else {
+                f += 1;
+                h = 0;
+            }
+        }
+        if (!(f >= INT_MIN && f <= (double)INT_MAX - (double)R)) return false;
+        *o = (int)f;
+        *off = h;
+        return true;
+    };
+    if (!axis(stop->cx, stop->cw, Z * viewW, W1, &stop->x1, &stop->hx) ||
+        !axis(stop->cy, stop->ch, Z * viewH, H1, &stop->y1, &stop->hy))
+        return false;
+    // R0 in C, and in the zoomed-out view.
+    if (stop->x0 < stop->cx || stop->y0 < stop->cy || (int64_t)stop->x0 + viewW > (int64_t)stop->cx + stop->cw ||
+        (int64_t)stop->y0 + viewH > (int64_t)stop->cy + stop->ch)
+        return false;
+    const double vx = stop->x1 + stop->hx, vy = stop->y1 + stop->hy;
+    return stop->x0 >= vx && stop->y0 >= vy && stop->x0 + viewW <= vx + Z * viewW &&
+           stop->y0 + viewH <= vy + Z * viewH;
+}
+
+// ---------------------------------------------------------------------------------------
 // Schedule.
 
 double OvStopFraction(int g) {
@@ -336,7 +466,7 @@ bool OvFitR1(const OvValidity& v, int x0, int y0, int viewW, int viewH, double z
 // inside that range.
 std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, int viewW, int viewH,
                                           int everyPasses, double maxZoom, size_t maxBytes, int maxTextureDim,
-                                          const std::function<bool()>& cancelled) {
+                                          const std::function<bool()>& cancelled, int wholeEvery) {
     std::vector<OvStop> stops;
     auto giveUp = [&cancelled] { return cancelled && cancelled(); };
     const auto& P = path.points;
@@ -348,8 +478,13 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
     int nZooms = 0;
     // (An R1 wider than kOvMaxStripWidth would need a strip over kOvStripBudget to stage.)
     const double z0 = OvZoomForImage(maxZoom, viewW, viewH, (std::min)(map.imageW, kOvMaxStripWidth), map.imageH);
-    if (!(z0 >= kOvMinZoom)) return stops;
-    for (double z = z0; nZooms < kOvMaxZoomTries; z *= kOvZoomBackoff) {
+    // The whole-image view, the same for every stop that shows it.
+    OvStop whole;
+    whole.whole = wholeEvery > 0 &&
+                  OvWholeView(map, viewW, viewH, kOvMaxZoom, kOvWholeBudgetFactor * maxBytes, maxTextureDim, &whole.zoom,
+                              &whole.cx, &whole.cy, &whole.cw, &whole.ch);
+    if (!(z0 >= kOvMinZoom) && !whole.whole) return stops;
+    for (double z = z0; z0 >= kOvMinZoom && nZooms < kOvMaxZoomTries; z *= kOvZoomBackoff) {
         if (z <= kOvMinZoom) {
             zooms[nZooms++] = kOvMinZoom;
             break;
@@ -387,6 +522,7 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
     if (every > nRows) every = nRows;
     const int nBlocks = nRows / every;
     int prevStopRow = -1;
+    int sinceWhole = 0;  // overviews planned since the last whole-image one
     for (int g = 0; g < nBlocks; g++) {
         if (giveUp()) return {};
         const int r = (g + 1) * every - 1;
@@ -398,6 +534,34 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
         if (margin < 1) continue;
         const int lo = row.xa + margin, hi = row.xb - margin;
         const int pref = ClampInt(row.xa + (int)std::floor(OvStopFraction(g) * len + 0.5), lo, hi);
+
+        // Whole-image turn: R0 inside C, kept a pixel off C's edges (the view is centred on C
+        // only to within half a pixel), as near the preferred spot as the pass allows.
+        if (whole.whole && sinceWhole + 1 >= wholeEvery && row.y > whole.cy &&
+            (int64_t)row.y + viewH < (int64_t)whole.cy + whole.ch) {
+            const int xlo = (std::max)(lo, whole.cx + 1), xhi = (std::min)(hi, whole.cx + whole.cw - viewW - 1);
+            if (xlo <= xhi) {
+                OvStop st = whole;
+                st.x0 = ClampInt(pref, xlo, xhi);
+                st.y0 = row.y;
+                st.dist = pa.dist + std::abs(st.x0 - pa.x);
+                st.passStart = pa.dist;
+                st.passEnd = pb.dist;
+                st.block = g;
+                st.row = r;
+                if (OvPlaceWhole(&st, viewW, viewH)) {
+                    const OvLayout lay = LayoutFor(st, viewW, viewH);
+                    if (lay.K > 0 && OvLayoutBytes(lay) <= kOvWholeBudgetFactor * maxBytes &&
+                        OvLayoutMaxDim(lay) <= maxTextureDim) {
+                        stops.push_back(st);
+                        prevStopRow = r;
+                        sinceWhole = 0;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (nZooms == 0) continue;  // (only whole-image stops fit this image)
 
         // Band of rows toured since the previous stop (this one's row included).
         int top = INT_MAX, bottom = INT_MIN;
@@ -470,6 +634,7 @@ std::vector<OvStop> BuildOverviewSchedule(const OvPath& path, const OvMap& map, 
         }
         stops.push_back(best);
         prevStopRow = r;
+        sinceWhole++;
     }
     return stops;
 }

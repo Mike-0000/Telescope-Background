@@ -88,6 +88,9 @@ void WriteDefaultConfig(const std::wstring& path) {
         L"; not fit the image, the overview zooms out as far as it can, so a high value means as far as\r\n"
         L"; each image allows. Large zooms read much more of the image before each overview.\r\n"
         L"overview_zoom=4\r\n"
+        L"; Every Nth overview shows the whole image instead (its largest rectangle without the ragged\r\n"
+        L"; black edges, fitted to the screen with black bars), 1-64; 0 = never. 1 = every overview.\r\n"
+        L"overview_whole_every=0\r\n"
         L"; Seconds each zoom (out, and back in) takes (1-60).\r\n"
         L"overview_zoom_seconds=6\r\n"
         L"; Seconds the zoomed-out view is held (0-600).\r\n"
@@ -194,6 +197,10 @@ Config LoadConfig() {
         if (!z.empty() && end != z.c_str()) zoom = v;
     }
     c.overviewZoom = zoom != zoom ? 4.0 : zoom < 1.5 ? 1.5 : zoom > 64 ? 64.0 : zoom;  // NaN -> the default
+    double whole = ReadNum(path, S, L"overview_whole_every", c.overviewWholeEvery);
+    if (!(whole >= 0)) whole = 0;
+    if (whole > 64) whole = 64;
+    c.overviewWholeEvery = (int)whole;
     c.overviewZoomSeconds = ReadNum(path, S, L"overview_zoom_seconds", c.overviewZoomSeconds);
     if (!(c.overviewZoomSeconds >= 1)) c.overviewZoomSeconds = 1;
     if (c.overviewZoomSeconds > 60) c.overviewZoomSeconds = 60;
@@ -242,6 +249,7 @@ bool SaveConfig(const Config& c) {
     flag(L"overview", c.overview);
     num(L"overview_every_passes", c.overviewEveryPasses);
     num(L"overview_zoom", c.overviewZoom);
+    num(L"overview_whole_every", c.overviewWholeEvery);
     num(L"overview_zoom_seconds", c.overviewZoomSeconds);
     num(L"overview_hold_seconds", c.overviewHoldSeconds);
     flag(L"pause_when_locked", c.pauseWhenLocked);

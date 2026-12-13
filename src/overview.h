@@ -132,6 +132,7 @@ private:
     // Settings (from Reset).
     bool enabled_ = false;
     int everyPasses_ = 4;
+    int wholeEvery_ = 0;
     double zoom_ = 4;
     double zoomSeconds_ = 6, holdSeconds_ = 8;
     int viewW_ = 0, viewH_ = 0, maxTextureDim_ = 0;
